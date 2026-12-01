@@ -78,6 +78,12 @@ public:
      * and a frame the chip never fetches is found by a later send, not this
      * one. Firmware commands keep the full exchange. */
     bool tx_quick_submit = false;
+    /* Probe-only: open the register plane and stop there — no DMA plane is
+     * selected, no locked memory is requested, no rings are programmed, so
+     * the transport can only read/write BAR2 and config space. For staged
+     * probes of a generation whose DMA plane is not ported yet (be8922probe's
+     * id/power/mac stages). The normal Open path is untouched. */
+    bool probe_only = false;
   };
 
   /* With tx_quick_submit, leaves out even the write of the ring index: frames
@@ -142,12 +148,16 @@ public:
                const std::function<bool()> &should_stop) override {
     (void)buf_size; /* USB URB tuning; the ring depth is fixed at creation */
     (void)n_xfers;
-    _dma->rx_loop(on_data, should_stop);
+    if (_dma)
+      _dma->rx_loop(on_data, should_stop);
   }
   /* The intf_pre_init slot: program the ring registers. Where the HAL calls
    * it is per generation (Jaguar2: before power-on; Kestrel: after
    * dmac_func_pre_en, before FWDL). */
-  void hci_setup() override { _dma->setup_rings(); }
+  void hci_setup() override {
+    if (_dma)
+      _dma->setup_rings();
+  }
   /* Live DEVCTL2 LTR_EN read from config space (see ITransport). False when
    * the PCIe capability is missing or unreadable — silence is the safe
    * side. */
@@ -165,7 +175,10 @@ public:
   bool cfg_write(uint32_t off, const void *buf, size_t len);
 
   /* Program the ring registers now (= hci_setup; kept for the staged probes). */
-  void setup_trx_rings() { _dma->setup_rings(); }
+  void setup_trx_rings() {
+    if (_dma)
+      _dma->setup_rings();
+  }
 
   /* ---- plane-facing services ---- */
   /* Raw BAR2 access at a 32-bit offset, bounds-checked against the mapping
@@ -203,7 +216,7 @@ public:
   int msi_fd() const;
   const Config &config() const { return _cfg; }
   const std::string &bdf() const { return _bdf; }
-  IPcieDmaPlane &dma_plane() { return *_dma; }
+  IPcieDmaPlane *dma_plane() { return _dma.get(); }
 
 private:
   struct Os; /* host backend state, defined in its .cpp */
@@ -226,7 +239,7 @@ private:
   void warn_oob(uint32_t off);
 
   template <typename T> T guarded_read(uint16_t reg) {
-    if (!_dma->reg_allowed(reg)) {
+    if (_dma && !_dma->reg_allowed(reg)) {
       _logger->warn("read(0x{:04x}) on PCIe: USB-page register, returning 0",
                     reg);
       return 0;
@@ -234,7 +247,7 @@ private:
     return mmio_read<T>(reg);
   }
   template <typename T> bool guarded_write(uint16_t reg, T v) {
-    if (!_dma->reg_allowed(reg)) {
+    if (_dma && !_dma->reg_allowed(reg)) {
       _logger->warn("write(0x{:04x}) on PCIe: USB-page register, dropped", reg);
       return false;
     }

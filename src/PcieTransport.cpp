@@ -11,12 +11,16 @@
 #if defined(DEVOURER_HAVE_KESTREL_8852C)
 #include "PcieDmaAx.h"
 #endif
+#if defined(DEVOURER_HAVE_BE_8922A)
+#include "PcieDmaBe.h"
+#endif
 
 namespace devourer {
 
 namespace {
 constexpr uint16_t kPciDidRtl8852ce = 0xC852;
 constexpr uint16_t kPciDidRtl8852be = 0xB852;
+constexpr uint16_t kPciDidRtl8922ae = 0x8922;
 } /* namespace */
 
 std::shared_ptr<PcieTransport> PcieTransport::Open(const std::string &bdf,
@@ -33,6 +37,12 @@ std::shared_ptr<PcieTransport> PcieTransport::Open(const std::string &bdf,
     return nullptr;
   if (!t->setup_config_space())
     return nullptr;
+  if (cfg.probe_only) {
+    /* Register-plane-only open: no DMA plane, no locked memory. */
+    logger->info("PcieTransport: {} probe-only (no DMA plane), BAR2 {} KiB",
+                 bdf, t->_mmio_len / 1024);
+    return t;
+  }
   if (!t->select_dma_plane())
     return nullptr;
   if (!t->init_dma())
@@ -65,6 +75,18 @@ bool PcieTransport::select_dma_plane() {
                    "unported; the 8852CE is)",
                    _pci_vid, _pci_did);
     return false;
+  case kPciDidRtl8922ae:
+    /* BE generation: the CH12 fwcmd ring (PcieDmaBe) is ported for FWDL/H2C;
+     * the data channels and RX queues are still to come. */
+#if defined(DEVOURER_HAVE_BE_8922A)
+    _dma = std::make_unique<PcieDmaBe>(*this, _logger);
+    return true;
+#else
+    _logger->error("PcieTransport: RTL8922AE ({:04x}:{:04x}) needs "
+                   "DEVOURER_BE_8922A=ON",
+                   _pci_vid, _pci_did);
+    return false;
+#endif
   default:
 #if defined(DEVOURER_PCIE_HAVE_88XX)
     /* The HalMAC 88xx ring plane; the factory still checks the chip-id. */

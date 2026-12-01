@@ -85,6 +85,13 @@ public:
    * the AX plane. Returns bytes submitted or a negative error. */
   virtual int tx_submit(uint8_t hint, uint8_t *buf, size_t len,
                         int timeout_ms) = 0;
+  /* PCIe WD-page TX: `wd` is the descriptor page (body+info+txwp+txaddr),
+   * `frame` the MPDU it points at. The plane places both in one slot and
+   * patches txaddr_info's DMA field to the frame's real address. */
+  virtual int tx_submit_wd_page(uint8_t, uint8_t *, size_t, uint8_t *, size_t,
+                                int) {
+    return -1;
+  }
 
   /* PcieTransport::set_tx_kick_deferred and tx_kick, on a plane that can
    * queue frames without telling the chip. */
@@ -99,6 +106,15 @@ public:
    * packet (descriptor-headed), never a USB-style aggregate. */
   virtual void rx_loop(const std::function<void(const uint8_t *, int)> &on_data,
                        const std::function<bool()> &should_stop) = 0;
+  /* Optional: host-side TX ring re-arm after a stalled FWDL burst. */
+  virtual void reset_tx_ring() {}
+  /* Optional: re-arm RXQ0 after MAC init has reset its host index. */
+  virtual void rearm_rx() {}
+  virtual uint16_t sync_tx_to_hw() { return 0; }
+  /* Optional: separate BBMCU FWDL channel (CH13 on BE). */
+  virtual void setup_ch13() {}
+  virtual int tx_submit_ch13(uint8_t *, size_t, int) { return -1; }
+  virtual void reset_ch13() {}
 
   /* Whether this plane consumes the vfio MSI eventfd in its RX loop. The
    * transport registers the vector only for a plane that says so, so a

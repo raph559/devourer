@@ -32,6 +32,13 @@ option(DEVOURER_8733B         "RTL8731BU / RTL8733BU USB support"               
 # src/kestrel/CLAUDE.md).
 option(DEVOURER_KESTREL_8852B "RTL8852BU / 8832BU (Kestrel 11ax, G6)"           ON)
 option(DEVOURER_KESTREL_8852C "RTL8852CU / 8832CU (Kestrel 11ax, G6)"           ON)
+# BE generation — the Wi-Fi 7 parts (rtw89 chip_gen RTW89_CHIP_BE). Only the
+# RTL8922AE (PCI 10EC:8922) is wired so far, and only its MAC bring-up plane:
+# identity, rtw8922a_pwr_on_func, the DMAC pre-enable, the efuse MAC window.
+# The BB/RF tables and the BE HAXI DMA plane are later phases, so on Windows
+# this compiles the register plane the probe uses (no frame plane yet). See
+# docs/RTL8922AE.md.
+option(DEVOURER_BE_8922A "RTL8922AE (BE / Wi-Fi 7: bring-up plane + probe)"    ON)
 # PCIe transport (vfio-pci on Linux, a register proxy driver on Windows, where
 # only the AX plane is ported). One transport, two DMA planes chosen
 # by PCI device id: the HalMAC-generation 88xx buffer-descriptor rings (the
@@ -102,9 +109,16 @@ if(DEVOURER_KESTREL_8852B OR DEVOURER_KESTREL_8852C)
 else()
     set(DEVOURER_KESTREL OFF)
 endif()
+# Convenience: the BE bring-up plane compiles when any BE variant is on.
+if(DEVOURER_BE_8922A)
+    set(DEVOURER_BE ON)
+else()
+    set(DEVOURER_BE OFF)
+endif()
 if(NOT DEVOURER_JAGUAR1 AND NOT DEVOURER_JAGUAR2 AND NOT DEVOURER_JAGUAR3
    AND NOT DEVOURER_8733B
    AND NOT DEVOURER_KESTREL
+   AND NOT DEVOURER_BE
    AND NOT DEVOURER_MT7612U)
     message(FATAL_ERROR
         "No chip support selected. Enable at least one of DEVOURER_JAGUAR1 / "
@@ -118,11 +132,11 @@ if(DEVOURER_PCIE)
             "DEVOURER_PCIE=ON requires Linux (vfio-pci) or Windows (register proxy).")
     endif()
     if(WIN32)
-        if(NOT DEVOURER_KESTREL_8852C)
+        if(NOT DEVOURER_KESTREL_8852C AND NOT DEVOURER_BE_8922A)
             message(FATAL_ERROR
-                "DEVOURER_PCIE=ON on Windows requires DEVOURER_KESTREL_8852C=ON: "
-                "only the AX plane is ported there (the 88xx plane waits on an "
-                "eventfd).")
+                "DEVOURER_PCIE=ON on Windows requires DEVOURER_KESTREL_8852C=ON "
+                "(the AX plane) or DEVOURER_BE_8922A=ON (the BE bring-up plane, "
+                "register access only).")
         endif()
         if(NOT EXISTS "${DEVOURER_REGPROXY_INCLUDE_DIR}/regproxy_ioctl.h")
             message(FATAL_ERROR
@@ -130,17 +144,19 @@ if(DEVOURER_PCIE)
                 "pointing at the register proxy driver's regproxy_ioctl.h.")
         endif()
     endif()
-    if(NOT DEVOURER_JAGUAR2_8821C AND NOT DEVOURER_KESTREL_8852C)
+    if(NOT DEVOURER_JAGUAR2_8821C AND NOT DEVOURER_KESTREL_8852C
+       AND NOT DEVOURER_BE_8922A)
         message(FATAL_ERROR
             "DEVOURER_PCIE=ON requires DEVOURER_JAGUAR2_8821C=ON (RTL8821CE, the "
-            "88xx buffer-descriptor DMA plane) or DEVOURER_KESTREL_8852C=ON "
-            "(RTL8852CE, the AX HAXI DMA plane) — a PCIe build without either "
-            "has no usable chip. Not an architectural limit for the HalMAC "
-            "families — RTL8822BE (Jaguar2) / RTL8822CE (Jaguar3) could reuse "
-            "the 88xx rings with per-chip HAL gates. Jaguar1 PCIe parts "
-            "(RTL8812AE/8821AE) are out of reach of this transport: pre-HalMAC "
-            "silicon with rtlwifi-style own-bit descriptor DMA, a different "
-            "engine entirely.")
+            "88xx buffer-descriptor DMA plane), DEVOURER_KESTREL_8852C=ON "
+            "(RTL8852CE, the AX HAXI DMA plane) or DEVOURER_BE_8922A=ON "
+            "(RTL8922AE, the BE bring-up plane — register access only) — a "
+            "PCIe build without any of them has no usable chip. Not an "
+            "architectural limit for the HalMAC families — RTL8822BE "
+            "(Jaguar2) / RTL8822CE (Jaguar3) could reuse the 88xx rings with "
+            "per-chip HAL gates. Jaguar1 PCIe parts (RTL8812AE/8821AE) are out "
+            "of reach of this transport: pre-HalMAC silicon with rtlwifi-style "
+            "own-bit descriptor DMA, a different engine entirely.")
     endif()
 endif()
 
@@ -455,6 +471,9 @@ if(DEVOURER_PCIE)
     if(DEVOURER_KESTREL_8852C)
         target_sources(devourer PRIVATE src/PcieDmaAx.cpp src/PcieDmaAx.h)
     endif()
+    if(DEVOURER_BE_8922A)
+        target_sources(devourer PRIVATE src/PcieDmaBe.cpp src/PcieDmaBe.h)
+    endif()
     target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_PCIE=1)
 endif()
 
@@ -532,6 +551,26 @@ if(DEVOURER_KESTREL)
     target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_KESTREL=1)
 endif()
 
+# --- BE (Wi-Fi 7 / 802.11be: RTL8922AE) ---
+# Fifth generation, ported from rtw89's mac_be/efuse_be/rtw8922a. Phase 1 is
+# the MAC bring-up plane only (identity, rtw8922a_pwr_on_func, the DMAC
+# pre-enable, the efuse MAC window); it has no IRadio backend yet, so it does
+# not count as chip support and is exercised through be8922probe. Dispatched
+# by PCI device id (10EC:8922), like the AX parts.
+if(DEVOURER_BE)
+    target_sources(devourer PRIVATE
+        src/be/BeChip.h
+        src/be/BeRegs.h
+        src/be/FwImage.cpp src/be/FwImage.h
+        src/be/RtlBeDevice.cpp src/be/RtlBeDevice.h
+        src/be/HalBe.cpp src/be/HalBe.h)
+    target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_BE=1)
+endif()
+
+if(DEVOURER_BE_8922A)
+    target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_BE_8922A=1)
+endif()
+
 if(DEVOURER_KESTREL_8852B)
     target_sources(devourer PRIVATE
         # Generated by tools/extract_8852b_fw.py (two NICCE images, cut-selected
@@ -539,6 +578,8 @@ if(DEVOURER_KESTREL_8852B)
         hal/hal8852b_fw.c hal/hal8852b_fw.h)
     target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_KESTREL_8852B=1)
 endif()
+
+
 
 if(DEVOURER_KESTREL_8852C)
     target_sources(devourer PRIVATE
@@ -658,6 +699,16 @@ if(DEVOURER_PCIE)
     target_link_libraries(pcieprobe PUBLIC devourer)
 endif()
 
+# be8922probe — staged bring-up prober for the BE generation (RTL8922AE):
+# register plane -> rtw8922a_pwr_on_func -> efuse MAC window + DMAC pre-enable.
+# Opens with Config::probe_only (no BE DMA plane yet), the pcieprobe sibling.
+if(DEVOURER_PCIE AND DEVOURER_BE_8922A)
+    add_executable(be8922probe
+        examples/be8922probe/main.cpp
+    )
+    target_link_libraries(be8922probe PUBLIC devourer)
+endif()
+
 # kestrel_tbtt_probe — bench probe for the AX beacon TBTT vs port-TSF semantics
 # (two RTL8852CEs: one beacons, the other reads the on-air egress TSF). The
 # ground truth behind Kestrel's PinBeaconTbtt.
@@ -757,6 +808,14 @@ add_executable(EnvConfigSelftest
 target_link_libraries(EnvConfigSelftest PUBLIC devourer)
 target_include_directories(EnvConfigSelftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/common)
 add_test(NAME env_config COMMAND EnvConfigSelftest)
+
+# src/be/FwImage.cpp headless: the rtw89 firmware container (MFW directory,
+# per-cut suites, board element) rebuilt from bytes, no firmware file needed.
+if(DEVOURER_BE)
+add_executable(BeFwImageSelftest tests/be_fw_image_selftest.cpp)
+target_link_libraries(BeFwImageSelftest PUBLIC devourer)
+add_test(NAME be_fw_image COMMAND BeFwImageSelftest)
+endif()
 
 # dwell-1 A/B injection over the firmware channel switch (issue #272 data
 # plane): one admitted data-frame opportunity per wall-clock slot, with

@@ -27,6 +27,7 @@
 #include "kestrel/RtlKestrelDevice.h"
 #endif
 #include "kestrel/KestrelUsbIds.h" /* header-only PID table, always compiled */
+#include "be/RtlBeDevice.h"
 #if defined(DEVOURER_HAVE_8733B)
 #include "rtl8733b/Rtl8733bDevice.h"
 #endif
@@ -349,6 +350,18 @@ std::unique_ptr<IRadio> WiFiDriver::CreateRadioPcie(
     _logger->error("CreateRadioPcie: null transport");
     return nullptr;
   }
+  /* RTL8922AE (BE / Wi-Fi 7). Its own orchestration lives in RtlBeDevice. */
+  if (transport->pci_vendor_id() == 0x10EC &&
+      transport->pci_device_id() == 0x8922) {
+    _logger->info("Creating RtlBeDevice RTL8922AE over PCIe ({}; PCI "
+                  "10ec:8922)",
+                  transport->bdf());
+    auto keep = transport;
+    return std::make_unique<RtlBeDevice>(
+        RtlAdapter(std::move(transport), _logger, cfg), std::move(keep),
+        _logger, cfg);
+  }
+
   /* AX parts first, by PCI device id — on that silicon 0x00FC is
    * R_AX_SYS_CHIPINFO (die-id), not a Jaguar chip-id, mirroring the USB
    * factory's PID-first Kestrel dispatch. */

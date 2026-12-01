@@ -53,6 +53,7 @@ constexpr uint16_t TXWP_VALID = 1u << 15;
 constexpr uint32_t ADDR_INFO_NR_MAX = 10;        /* RTW89_TXADDR_INFO_NR_V1 */
 constexpr uint32_t ADDR_INFO_LEN_MAX = 2044;     /* TXADDR_INFO_LENTHG_V1_MAX */
 constexpr uint32_t ADDR_INFO_SZ = pcie_ax::kAddrInfoBytes;
+constexpr uint32_t ADDR_INFO_V0_SZ = pcie_ax::kAddrInfoBytesV0;
 constexpr uint32_t WP_INFO_SZ = 8;
 constexpr uint32_t RXBD_INFO_FS = 1u << 15;
 constexpr uint32_t RXBD_INFO_LS = 1u << 14;
@@ -66,8 +67,10 @@ constexpr uint32_t WD_BODY0_STF_MODE = 1u << 10; /* USB store-and-forward */
 constexpr uint32_t WD_BODY0_WDINFO_EN = 1u << 22;
 constexpr uint32_t WD_BODY1_ADDR_INFO_NUM_SH = 26;
 constexpr uint32_t WD_BODY1_ADDR_INFO_NUM_MSK = 0x3F;
-constexpr uint32_t WD_BODY_LEN_V1 = 32; /* 8852C wd_body_t_v1 */
+constexpr uint32_t WD_BODY_LEN_8852B = 24; /* 8852B wd_body_t */
+constexpr uint32_t WD_BODY_LEN_V1 = 32;    /* 8852C wd_body_t_v1 */
 constexpr uint32_t WD_INFO_LEN = 24;
+constexpr uint16_t DRV_INFO_UNIT_8852B = 8;
 constexpr uint16_t DRV_INFO_UNIT_8852C = 16;
 
 constexpr size_t PAGE_SZ = pcie_dma::kPageSize;
@@ -90,17 +93,20 @@ inline void wr_le16(uint8_t *p, uint16_t v) {
   p[1] = static_cast<uint8_t>(v >> 8);
 }
 using pcie_ax::addr_info_write;
+using pcie_ax::addr_info_write_v0;
 using pcie_ax::bd_write;
 
 constexpr size_t RING_BYTES = PcieDmaAx::kBdLen * BD_SZ;
 
 constexpr bool is_pow2(size_t v) { return v && (v & (v - 1)) == 0; }
 static_assert(is_pow2(RING_BYTES) && is_pow2(PcieDmaAx::kRxBufStride) &&
+                  is_pow2(PcieDmaAx::kRxBufStride8852B) &&
                   is_pow2(PcieDmaAx::kWdPageSize) &&
                   is_pow2(PcieDmaAx::kPayloadSize) &&
                   is_pow2(PcieDmaAx::kFwcmdSlotStride),
               "slab strides must be powers of two (chunk-boundary safety)");
 static_assert(PcieDmaAx::kRxBufStride >= PcieDmaAx::kRxBufSize &&
+                  PcieDmaAx::kRxBufStride8852B >= PcieDmaAx::kRxBufSize8852B &&
                   PcieDmaAx::kFwcmdSlotStride >= PcieDmaAx::kFwcmdSlotSize,
               "a stride must hold its object");
 
@@ -109,7 +115,7 @@ static_assert(PcieDmaAx::kRxBufStride >= PcieDmaAx::kRxBufSize &&
 struct Layout {
   size_t txbd, rxq_bd, rpq_bd, rxq_buf, rpq_buf, wd, payload, fwcmd, total;
 };
-Layout layout() {
+Layout layout(uint32_t rx_stride) {
   size_t end = 0;
   auto area = [&end](size_t stride, size_t count) {
     const size_t align = stride > PAGE_SZ ? stride : PAGE_SZ;
@@ -123,8 +129,8 @@ Layout layout() {
   l.txbd = area(RING_BYTES, PcieDmaAx::kTxChannels);
   l.rxq_bd = area(RING_BYTES, 1);
   l.rpq_bd = area(RING_BYTES, 1);
-  l.rxq_buf = area(PcieDmaAx::kRxBufStride, PcieDmaAx::kBdLen);
-  l.rpq_buf = area(PcieDmaAx::kRxBufStride, PcieDmaAx::kBdLen);
+  l.rxq_buf = area(rx_stride, PcieDmaAx::kBdLen);
+  l.rpq_buf = area(rx_stride, PcieDmaAx::kBdLen);
   l.wd = area(PcieDmaAx::kWdPageSize, PcieDmaAx::kWdPages);
   l.fwcmd = area(PcieDmaAx::kFwcmdSlotStride, PcieDmaAx::kBdLen);
   l.total = page_align(end);
@@ -134,31 +140,47 @@ Layout layout() {
 } /* namespace */
 
 PcieDmaAx::PcieDmaAx(PcieTransport &t, Logger_t logger, int rx_poll_us,
-                     bool quick_submit)
+                     bool quick_submit, bool is_8852b)
     : _t(t), _logger(std::move(logger)), _rx_poll_us(rx_poll_us),
-      _quick_submit(quick_submit) {
+      _quick_submit(quick_submit), _is_8852b(is_8852b) {
   static_assert(WD_BODY_LEN_V1 + WD_INFO_LEN + WP_INFO_SZ +
                         ADDR_INFO_NR_MAX * ADDR_INFO_SZ <=
                     kWdPageSize,
                 "WD page overflow");
+  static_assert(WD_BODY_LEN_8852B + WD_INFO_LEN + WP_INFO_SZ +
+                        ADDR_INFO_V0_SZ <=
+                    kWdPageSize,
+                "8852B WD page overflow");
   static_assert(ADDR_INFO_NR_MAX * ADDR_INFO_LEN_MAX >= kPayloadSize,
                 "payload bounce not addressable by addr_info");
 }
 
-size_t PcieDmaAx::slab_bytes() const { return layout().total; }
+size_t PcieDmaAx::slab_bytes() const { return layout(rx_buf_stride()).total; }
 
-unsigned PcieDmaAx::dma_address_bits() const { return pcie_ax::kAddressBits; }
+unsigned PcieDmaAx::dma_address_bits() const {
+  return _is_8852b ? pcie_ax::kAddressBitsV0 : pcie_ax::kAddressBits;
+}
 
-/* The frame payloads. Unlike everything else they must stay below 4 GiB: the
- * chip does not follow the high address bits of a WD page's entries. */
+/* The frame payloads (and on 8852B without a DAC-compatible root complex, the
+ * entire slab) must stay below 4 GiB. */
 size_t PcieDmaAx::low_slab_bytes() const {
-  const Layout l = layout();
+  const Layout l = layout(rx_buf_stride());
+  if (_is_8852b)
+    return l.total;
   return l.payload + static_cast<size_t>(kPayloadSize) * kWdPages;
 }
 
 std::vector<DmaQuiesceOp> PcieDmaAx::quiesce_ops() const {
   /* HalKestrel::pcie_ctrl_dma_all(false), then the stop bit of every channel. */
   namespace r = kestrel::reg;
+  if (_is_8852b) {
+    return {
+        {r::R_AX_PCIE_DMA_STOP1, r::B_AX_STOP_PCIEIO, true},
+        {r::R_AX_PCIE_INIT_CFG1, r::B_AX_TXHCI_EN | r::B_AX_RXHCI_EN, false},
+        {r::R_AX_PCIE_DMA_STOP1,
+         r::PCIE_DMA_STOP1_CHANS_8852B | r::B_AX_STOP_WPDMA, true},
+    };
+  }
   return {
       {r::R_AX_HAXI_INIT_CFG1, r::B_AX_STOP_AXI_MST, true},
       {r::R_AX_HAXI_INIT_CFG1, r::B_AX_TXHCI_EN_V1 | r::B_AX_RXHCI_EN_V1, false},
@@ -169,27 +191,39 @@ std::vector<DmaQuiesceOp> PcieDmaAx::quiesce_ops() const {
 }
 
 bool PcieDmaAx::attach(const DmaSlab &dma) {
-  const Layout l = layout();
+  const uint32_t stride = rx_buf_stride();
+  const Layout l = layout(stride);
   if (dma.len < l.total ||
-      (dma.chunk_bytes && dma.chunk_bytes % kRxBufStride != 0)) {
+      (dma.chunk_bytes && dma.chunk_bytes % stride != 0)) {
     _logger->error("PcieDmaAx: DMA slab unusable ({} B in {} B chunks, need {} "
                    "B in multiples of {} B)",
-                   dma.len, dma.chunk_bytes, l.total, kRxBufStride);
+                   dma.len, dma.chunk_bytes, l.total, stride);
     return false;
   }
-  /* Only the frame payloads may sit in a head of smaller chunks. */
-  if (dma.head_bytes && (dma.head_bytes != low_slab_bytes() ||
-                         dma.head_chunk_bytes % kPayloadSize != 0)) {
+  /* Only the low region may sit in a head of smaller chunks. */
+  const size_t min_head = low_slab_bytes();
+  if (dma.head_bytes &&
+      ((_is_8852b ? (dma.head_bytes < min_head) : (dma.head_bytes != min_head)) ||
+       dma.head_chunk_bytes % kPayloadSize != 0)) {
     _logger->error("PcieDmaAx: DMA slab head unusable ({} B in {} B chunks)",
                    dma.head_bytes, dma.head_chunk_bytes);
     return false;
   }
+  const uint64_t addr_limit =
+      _is_8852b ? pcie_ax::kLowAddressLimit : pcie_ax::kAddressLimit;
   const size_t chunk_span = dma.chunk_bytes ? dma.chunk_bytes : dma.len;
   for (const uint64_t base : dma.chunk_iova) {
-    if (base + chunk_span > pcie_ax::kAddressLimit) {
+    if (base + chunk_span > addr_limit) {
       _logger->error("PcieDmaAx: DMA slab at 0x{:x} is beyond the {} address "
                      "bits the descriptors carry",
-                     base, pcie_ax::kAddressBits);
+                     base, dma_address_bits());
+      return false;
+    }
+  }
+  for (const uint64_t base : dma.head_iova) {
+    if (base + dma.head_chunk_bytes > pcie_ax::kLowAddressLimit) {
+      _logger->error("PcieDmaAx: DMA head page at 0x{:x} is not below 4 GiB",
+                     base);
       return false;
     }
   }
@@ -204,35 +238,36 @@ bool PcieDmaAx::attach(const DmaSlab &dma) {
   }
   _slab = dma;
   uint8_t *const slab = dma.va;
+  const TxChRegs *ch_tbl = _is_8852b ? kTxCh8852B : kTxCh;
   for (uint32_t ch = 0; ch < kTxChannels; ch++) {
     TxRing &r = _tx[ch];
+    r = TxRing{};
+    if (!tx_ch_active(ch))
+      continue;
     const size_t off = l.txbd + static_cast<size_t>(ch) * RING_BYTES;
     r.bd = slab + off;
     r.bd_iova = dma.iova(off);
-    r.wp = 0;
-    r.hw_seen = 0;
-    r.told = 0;
-    r.reg_num = kTxCh[ch].num;
-    r.reg_idx = kTxCh[ch].idx;
-    r.reg_bdram = kTxCh[ch].bdram;
-    r.reg_desa_l = kTxCh[ch].desa_l;
-    r.bdram = kTxCh[ch].bd_start | (static_cast<uint32_t>(kTxCh[ch].bd_max) << 8) |
-              (static_cast<uint32_t>(kTxCh[ch].bd_min) << 16);
+    r.reg_num = ch_tbl[ch].num;
+    r.reg_idx = ch_tbl[ch].idx;
+    r.reg_bdram = ch_tbl[ch].bdram;
+    r.reg_desa_l = ch_tbl[ch].desa_l;
+    r.bdram = ch_tbl[ch].bd_start | (static_cast<uint32_t>(ch_tbl[ch].bd_max) << 8) |
+              (static_cast<uint32_t>(ch_tbl[ch].bd_min) << 16);
   }
   _rxq.bd = slab + l.rxq_bd;
   _rxq.bd_iova = dma.iova(l.rxq_bd);
   _rxq.bufs = slab + l.rxq_buf;
   _rxq.bufs_off = l.rxq_buf;
-  _rxq.reg_num = R_RXQ_NUM;
-  _rxq.reg_idx = R_RXQ_IDX;
-  _rxq.reg_desa_l = R_RXQ_DESA_L;
+  _rxq.reg_num = _is_8852b ? R_RXQ_NUM_V0 : R_RXQ_NUM;
+  _rxq.reg_idx = _is_8852b ? R_RXQ_IDX_V0 : R_RXQ_IDX;
+  _rxq.reg_desa_l = _is_8852b ? R_RXQ_DESA_L_V0 : R_RXQ_DESA_L;
   _rpq.bd = slab + l.rpq_bd;
   _rpq.bd_iova = dma.iova(l.rpq_bd);
   _rpq.bufs = slab + l.rpq_buf;
   _rpq.bufs_off = l.rpq_buf;
-  _rpq.reg_num = R_RPQ_NUM;
-  _rpq.reg_idx = R_RPQ_IDX;
-  _rpq.reg_desa_l = R_RPQ_DESA_L;
+  _rpq.reg_num = _is_8852b ? R_RPQ_NUM_V0 : R_RPQ_NUM;
+  _rpq.reg_idx = _is_8852b ? R_RPQ_IDX_V0 : R_RPQ_IDX;
+  _rpq.reg_desa_l = _is_8852b ? R_RPQ_DESA_L_V0 : R_RPQ_DESA_L;
   for (uint32_t i = 0; i < kBdLen; i++) {
     arm_rx_bd(_rxq, i);
     arm_rx_bd(_rpq, i);
@@ -253,8 +288,8 @@ bool PcieDmaAx::attach(const DmaSlab &dma) {
 
 void PcieDmaAx::arm_rx_bd(RxRing &r, uint32_t idx) {
   bd_write(r.bd + static_cast<size_t>(idx) * BD_SZ,
-           static_cast<uint16_t>(kRxBufSize), 0,
-           _slab.iova(r.bufs_off + static_cast<size_t>(idx) * kRxBufStride));
+           static_cast<uint16_t>(rx_buf_size()), 0,
+           _slab.iova(r.bufs_off + static_cast<size_t>(idx) * rx_buf_stride()));
 }
 
 uint32_t PcieDmaAx::hw_idx(uint16_t reg_idx) {
@@ -284,7 +319,10 @@ void PcieDmaAx::setup_rings() {
     _t.mmio_write<uint32_t>(reg_desa_l, static_cast<uint32_t>(iova));
     _t.mmio_write<uint32_t>(reg_desa_l + 4u, static_cast<uint32_t>(iova >> 32));
   };
+  uint32_t active_tx = 0;
   for (uint32_t ch = 0; ch < kTxChannels; ch++) {
+    if (!tx_ch_active(ch))
+      continue;
     TxRing &r = _tx[ch];
     r.wp = 0;
     r.hw_seen = 0;
@@ -292,6 +330,7 @@ void PcieDmaAx::setup_rings() {
     _t.mmio_write<uint16_t>(r.reg_num, static_cast<uint16_t>(kBdLen & IDX_MASK));
     _t.mmio_write<uint32_t>(r.reg_bdram, r.bdram);
     write_ring_base(r.reg_desa_l, r.bd_iova);
+    active_tx++;
   }
   for (RxRing *r : {&_rxq, &_rpq}) {
     r->wp = 0;
@@ -309,9 +348,10 @@ void PcieDmaAx::setup_rings() {
   _rx_assembling = false;
   _rx_assembly.clear();
   std::atomic_thread_fence(std::memory_order_seq_cst);
-  _logger->info("PcieDmaAx: rings programmed (13 TX × {} BDs, RXQ/RPQ {} × "
+  _logger->info("PcieDmaAx: rings programmed ({} TX x {} BDs, RXQ/RPQ {} x "
                 "{} B, {} WD pages @ IOVA 0x{:x})",
-                kBdLen, kBdLen, kRxBufSize, kWdPages, _slab.iova(_wd_off));
+                active_tx, kBdLen, kBdLen, rx_buf_size(), kWdPages,
+                _slab.iova(_wd_off));
 }
 
 bool PcieDmaAx::ring_has_room(TxRing &r, int ch) {
@@ -355,8 +395,8 @@ bool PcieDmaAx::wait_consumed(TxRing &r, int ch, int timeout_ms) {
 
 int PcieDmaAx::tx_submit(uint8_t hint, uint8_t *buf, size_t len,
                          int timeout_ms) {
-  if (hint >= kTxChannels) {
-    _logger->error("PcieDmaAx: tx on unknown DMA channel {}", hint);
+  if (hint >= kTxChannels || !tx_ch_active(hint)) {
+    _logger->error("PcieDmaAx: tx on unsupported DMA channel {}", hint);
     return -1;
   }
   /* One lock per channel: the rings are independent (CH12 fwcmd vs a data or
@@ -393,15 +433,16 @@ int PcieDmaAx::submit_fwcmd(uint8_t *buf, size_t len, int timeout_ms) {
 }
 
 int PcieDmaAx::submit_wd(int ch, uint8_t *buf, size_t len, int timeout_ms) {
-  /* The HAL hands us [wd_body_v1][wd_info if WDINFO_EN][frame] exactly as it
+  /* The HAL hands us [wd_body[_v1]][wd_info if WDINFO_EN][frame] exactly as it
    * would bulk-OUT it on USB. */
-  if (len < WD_BODY_LEN_V1) {
+  const uint32_t wd_body_len = _is_8852b ? WD_BODY_LEN_8852B : WD_BODY_LEN_V1;
+  if (len < wd_body_len) {
     _logger->error("PcieDmaAx: WD buffer too short ({})", len);
     return -1;
   }
   uint32_t dw0 = rd_le32(buf);
   const uint32_t wd_len =
-      WD_BODY_LEN_V1 + ((dw0 & WD_BODY0_WDINFO_EN) ? WD_INFO_LEN : 0);
+      wd_body_len + ((dw0 & WD_BODY0_WDINFO_EN) ? WD_INFO_LEN : 0);
   if (len < wd_len) {
     _logger->error("PcieDmaAx: WD buffer shorter than its descriptor ({} < {})",
                    len, wd_len);
@@ -469,18 +510,28 @@ int PcieDmaAx::submit_wd(int ch, uint8_t *buf, size_t len, int timeout_ms) {
   wr_le16(wp + 4, 0);
   wr_le16(wp + 6, 0);
 
-  /* addr_info_v1 ×n over the payload bounce (rtw89_pci_fill_txaddr_info_v1). */
+  /* addr_info: 8852B uses one 8-byte addr_info_32 entry; 8852C uses
+   * addr_info_v1 x n (rtw89_pci_fill_txaddr_info[_v1]). */
   uint8_t *ai = wp + WP_INFO_SZ;
-  uint32_t remain = flen, n = 0;
-  uint64_t dma = pl_iova;
-  for (; n < ADDR_INFO_NR_MAX && remain; n++) {
-    const uint32_t chunk = remain > ADDR_INFO_LEN_MAX ? ADDR_INFO_LEN_MAX : remain;
-    remain -= chunk;
-    addr_info_write(ai, chunk, /*last=*/remain == 0, dma);
-    dma += chunk;
-    ai += ADDR_INFO_SZ;
+  uint32_t n = 0;
+  uint32_t page_len = 0;
+  if (_is_8852b) {
+    addr_info_write_v0(ai, flen, /*last=*/true, pl_iova);
+    n = 1;
+    page_len = wd_len + WP_INFO_SZ + ADDR_INFO_V0_SZ;
+  } else {
+    uint32_t remain = flen;
+    uint64_t dma = pl_iova;
+    for (; n < ADDR_INFO_NR_MAX && remain; n++) {
+      const uint32_t chunk =
+          remain > ADDR_INFO_LEN_MAX ? ADDR_INFO_LEN_MAX : remain;
+      remain -= chunk;
+      addr_info_write(ai, chunk, /*last=*/remain == 0, dma);
+      dma += chunk;
+      ai += ADDR_INFO_SZ;
+    }
+    page_len = wd_len + WP_INFO_SZ + n * ADDR_INFO_SZ;
   }
-  const uint32_t page_len = wd_len + WP_INFO_SZ + n * ADDR_INFO_SZ;
 
   /* wd_body patch: this is a WD page (not an inline frame), no USB
    * store-and-forward, and the addr_info count. WP_OFFSET stays as the HAL
@@ -532,15 +583,19 @@ uint32_t PcieDmaAx::reap_rpq_locked() {
     return 0;
   std::atomic_thread_fence(std::memory_order_acquire);
   uint32_t n = 0;
+  const uint32_t max_rx = rx_buf_size();
+  const uint32_t stride = rx_buf_stride();
+  const uint16_t drv_unit =
+      _is_8852b ? DRV_INFO_UNIT_8852B : DRV_INFO_UNIT_8852C;
   while (_rpq.wp != hw && n < kBdLen) {
-    const uint8_t *buf = _rpq.bufs + static_cast<size_t>(_rpq.wp) * kRxBufStride;
+    const uint8_t *buf = _rpq.bufs + static_cast<size_t>(_rpq.wp) * stride;
     const uint32_t info = rd_le32(buf);
     const uint32_t blen = info & RXBD_INFO_LEN_MSK;
     const bool fs = info & RXBD_INFO_FS, ls = info & RXBD_INFO_LS;
-    if (fs && ls && blen > 4 && blen <= kRxBufSize) {
+    if (fs && ls && blen > 4 && blen <= max_rx) {
       /* rxd (16/32 B) + drv_info, then 4-byte RPP words to the end. */
       kestrel::KestrelRxFrame f{};
-      if (kestrel::parse_rx_8852b(buf + 4, blen - 4, f, DRV_INFO_UNIT_8852C)) {
+      if (kestrel::parse_rx_8852b(buf + 4, blen - 4, f, drv_unit)) {
         for (uint32_t off = 0; off + 4 <= f.payload_len; off += 4) {
           const uint32_t rpp = rd_le32(f.payload + off);
           release_page((rpp >> RPP_SEQ_SH) & RPP_SEQ_MSK,
@@ -570,12 +625,14 @@ uint32_t PcieDmaAx::reap_rxq(
     return 0;
   std::atomic_thread_fence(std::memory_order_acquire);
   uint32_t n = 0;
+  const uint32_t max_rx = rx_buf_size();
+  const uint32_t stride = rx_buf_stride();
   while (_rxq.wp != hw && n < kBdLen) {
-    const uint8_t *buf = _rxq.bufs + static_cast<size_t>(_rxq.wp) * kRxBufStride;
+    const uint8_t *buf = _rxq.bufs + static_cast<size_t>(_rxq.wp) * stride;
     const uint32_t info = rd_le32(buf);
     const uint32_t blen = info & RXBD_INFO_LEN_MSK;
     const bool fs = info & RXBD_INFO_FS, ls = info & RXBD_INFO_LS;
-    if (blen > 4 && blen <= kRxBufSize) {
+    if (blen > 4 && blen <= max_rx) {
       const uint8_t *data = buf + 4;
       const int dlen = static_cast<int>(blen - 4);
       if (fs && dlen >= 4) {
@@ -645,6 +702,11 @@ void PcieDmaAx::rx_loop(
 }
 
 void PcieDmaAx::irq_mask() {
+  if (_is_8852b) {
+    _t.mmio_write<uint32_t>(R_AX_HAXI_HIMR00, 0);
+    _t.mmio_write<uint32_t>(R_AX_PCIE_HIMR10, 0);
+    return;
+  }
   _t.mmio_write<uint32_t>(R_AX_PCIE_HIMR00_V1, 0);
   _t.mmio_write<uint32_t>(R_AX_HAXI_HIMR00, 0);
 }
@@ -657,7 +719,7 @@ void PcieDmaAx::set_tx_kick_deferred(bool deferred) {
 bool PcieDmaAx::tx_kick() {
   bool any = false;
   for (uint32_t ch = 0; ch < kTxChannels; ch++) {
-    if (ch == kFwcmdCh) continue;
+    if (ch == kFwcmdCh || !tx_ch_active(ch)) continue;
     std::lock_guard<std::mutex> lk(_tx_mu[ch]);
     TxRing &r = _tx[ch];
     if (r.told == r.wp) continue;

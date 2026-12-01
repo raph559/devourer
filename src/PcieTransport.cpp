@@ -8,7 +8,7 @@
 #include "PcieDma88xx.h"
 #define DEVOURER_PCIE_HAVE_88XX 1
 #endif
-#if defined(DEVOURER_HAVE_KESTREL_8852C)
+#if defined(DEVOURER_HAVE_KESTREL)
 #include "PcieDmaAx.h"
 #endif
 
@@ -17,6 +17,7 @@ namespace devourer {
 namespace {
 constexpr uint16_t kPciDidRtl8852ce = 0xC852;
 constexpr uint16_t kPciDidRtl8852be = 0xB852;
+constexpr uint16_t kPciDidRtl8852beAlt = 0xB85B;
 } /* namespace */
 
 std::shared_ptr<PcieTransport> PcieTransport::Open(const std::string &bdf,
@@ -60,11 +61,18 @@ bool PcieTransport::select_dma_plane() {
     return false;
 #endif
   case kPciDidRtl8852be:
-    _logger->error("PcieTransport: RTL8852BE ({:04x}:{:04x}) is not ported "
-                   "(its PCIe power sequence and single-BDRAM ring table are "
-                   "unported; the 8852CE is)",
+  case kPciDidRtl8852beAlt:
+#if defined(DEVOURER_HAVE_KESTREL_8852B)
+    _dma = std::make_unique<PcieDmaAx>(*this, _logger, _cfg.rx_poll_us,
+                                       _cfg.tx_quick_submit,
+                                       /*is_8852b=*/true);
+    return true;
+#else
+    _logger->error("PcieTransport: RTL8852BE ({:04x}:{:04x}) needs "
+                   "DEVOURER_KESTREL_8852B=ON",
                    _pci_vid, _pci_did);
     return false;
+#endif
   default:
 #if defined(DEVOURER_PCIE_HAVE_88XX)
     /* The HalMAC 88xx ring plane; the factory still checks the chip-id. */

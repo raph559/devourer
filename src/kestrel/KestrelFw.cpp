@@ -185,17 +185,20 @@ bool KestrelFw::hfc_init_dlfw() {
   const uint16_t page_ctrl = c ? r::R_AX_CH_PAGE_CTRL_V1 : r::R_AX_CH_PAGE_CTRL;
   /* set_fc_func_en(0, 0): clear FC_EN + CH12_EN. */
   clr32(fc_ctrl, r::B_AX_HCI_FC_EN | r::B_AX_HCI_FC_CH12_EN);
-  /* set_fc_h2c: CH_PAGE_CTRL = h2c_prec<<16; HCI_FC_CTRL CH12_FULL_COND=X2.
-   * The 8852C PCIe DLFW pre-cost is 256 pages (hfc_preccfg_pcie_dlfw_8852c),
-   * the USB one 32. */
+  /* set_fc_h2c: CH_PAGE_CTRL = h2c_prec<<16; HCI_FC_CTRL CH12_FULL_COND.
+   * 8852C PCIe DLFW uses 256 pages, 8852B PCIe uses hfc_preccfg_pcie (40 pages,
+   * full-cond X1), and USB uses 32 pages / X2. */
   const uint16_t h2c_prec =
-      _pcie ? r::HFC_PCIE_DLFW_H2C_PREC_8852C : r::HFC_USB_H2C_PREC_8852B;
+      _pcie ? (c ? r::HFC_PCIE_DLFW_H2C_PREC_8852C : r::HFC_PCIE_H2C_PREC)
+            : r::HFC_USB_H2C_PREC_8852B;
+  const uint8_t h2c_cond =
+      (_pcie && !c) ? r::HFC_FULL_COND_X1 : r::HFC_FULL_COND_X2;
   _device.rtw_write32(
       page_ctrl, (static_cast<uint32_t>(h2c_prec & r::B_AX_PREC_PAGE_CH12_MSK)
                   << r::B_AX_PREC_PAGE_CH12_SH));
   _device.rtw_write32(
       fc_ctrl,
-      r::set_clr_word(_device.rtw_read32(fc_ctrl), r::HFC_FULL_COND_X2,
+      r::set_clr_word(_device.rtw_read32(fc_ctrl), h2c_cond,
                       r::B_AX_HCI_FC_CH12_FULL_COND_MSK,
                       r::B_AX_HCI_FC_CH12_FULL_COND_SH));
   /* set_fc_func_en(0, 1): clear FC_EN, set CH12_EN. */
@@ -224,6 +227,8 @@ bool KestrelFw::dmac_pre_init() {
     clr32(r::R_AX_HAXI_DMA_STOP1, r::HAXI_DMA_STOP1_CHANS);
     clr32(r::R_AX_HAXI_DMA_STOP2, r::HAXI_DMA_STOP2_CHANS);
     set32(r::R_AX_PLATFORM_ENABLE, r::B_AX_AXIDMA_EN);
+  } else if (_pcie) {
+    set32(r::R_AX_DMAC_CLK_EN, r::B_AX_DISPATCHER_CLK_EN);
   }
   if (!dle_init_dlfw())
     return false;

@@ -16,6 +16,8 @@ namespace devourer {
 
 namespace {
 constexpr uint16_t kPciDidRtl8852ce = 0xC852;
+constexpr uint16_t kPciDidRtl8852be = 0xB852;
+constexpr uint16_t kPciDidRtl8852beAlt = 0xB85B;
 } /* namespace */
 
 struct PcieTransport::Os {
@@ -278,7 +280,8 @@ bool PcieTransport::setup_config_space() {
      * read of a device that stops answering never completes and the CPU
      * hangs in the MMIO load instead of seeing all-ones, so the AX parts
      * (rtw89 leaves the timeout alone) keep it. */
-    if (_pci_did != kPciDidRtl8852ce) {
+    if (_pci_did != kPciDidRtl8852ce && _pci_did != kPciDidRtl8852be &&
+        _pci_did != kPciDidRtl8852beAlt) {
       uint16_t devctl2 = 0;
       cfg_read(pcie_cap + 0x28, &devctl2, 2);
       devctl2 |= 1u << 4;

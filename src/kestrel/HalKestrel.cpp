@@ -247,8 +247,70 @@ void HalKestrel::pcie_disable_eq() {
                 speed, level);
 }
 
+bool HalKestrel::pcie_mdio_read16(uint8_t addr, uint16_t &val) {
+  _device.rtw_write8(r::R_AX_MDIO_CFG, static_cast<uint8_t>(addr & 0x1Fu));
+  uint16_t cfg = _device.rtw_read16(r::R_AX_MDIO_CFG);
+  const uint16_t page = (addr < 0x20) ? r::MDIO_PG0_G1 : r::MDIO_PG1_G1;
+  cfg = static_cast<uint16_t>((cfg & ~r::B_AX_MDIO_PHY_ADDR_MSK) |
+                              (page << r::B_AX_MDIO_PHY_ADDR_SH));
+  _device.rtw_write16(r::R_AX_MDIO_CFG, cfg);
+  _device.rtw_write16(r::R_AX_MDIO_CFG,
+                      static_cast<uint16_t>(cfg | r::B_AX_MDIO_RFLAG));
+  for (int i = 0; i < 200; ++i) {
+    if (!(_device.rtw_read16(r::R_AX_MDIO_CFG) & r::B_AX_MDIO_RFLAG)) {
+      val = _device.rtw_read16(r::R_AX_MDIO_RDATA);
+      return true;
+    }
+    delay_us(10);
+  }
+  _logger->error("Kestrel PCIe: MDIO R16 0x{:02x} timeout", addr);
+  return false;
+}
+
+bool HalKestrel::pcie_mdio_write16_mask(uint8_t addr, uint16_t mask,
+                                        uint16_t data) {
+  uint16_t cur = 0;
+  if (!pcie_mdio_read16(addr, cur))
+    return false;
+  unsigned shift = 0;
+  uint16_t m = mask;
+  while (m && (m & 1u) == 0) {
+    m >>= 1;
+    ++shift;
+  }
+  const uint16_t next =
+      static_cast<uint16_t>((cur & ~mask) | ((data << shift) & mask));
+  _device.rtw_write16(r::R_AX_MDIO_WDATA, next);
+  _device.rtw_write8(r::R_AX_MDIO_CFG, static_cast<uint8_t>(addr & 0x1Fu));
+  uint16_t cfg = _device.rtw_read16(r::R_AX_MDIO_CFG);
+  const uint16_t page = (addr < 0x20) ? r::MDIO_PG0_G1 : r::MDIO_PG1_G1;
+  cfg = static_cast<uint16_t>((cfg & ~r::B_AX_MDIO_PHY_ADDR_MSK) |
+                              (page << r::B_AX_MDIO_PHY_ADDR_SH));
+  _device.rtw_write16(r::R_AX_MDIO_CFG, cfg);
+  _device.rtw_write16(r::R_AX_MDIO_CFG,
+                      static_cast<uint16_t>(cfg | r::B_AX_MDIO_WFLAG));
+  for (int i = 0; i < 200; ++i) {
+    if (!(_device.rtw_read16(r::R_AX_MDIO_CFG) & r::B_AX_MDIO_WFLAG))
+      return true;
+    delay_us(10);
+  }
+  _logger->error("Kestrel PCIe: MDIO W16 0x{:02x}=0x{:04x} timeout", addr,
+                 next);
+  return false;
+}
+
 void HalKestrel::pcie_ctrl_dma_all(bool enable) {
-  /* rtw89_pci_ctrl_dma_all: STOP_AXI_MST + the TX/RX HCI enables. */
+  /* rtw89_pci_ctrl_dma_all: STOP_PCIEIO / STOP_AXI_MST + TX/RX HCI enables. */
+  if (_variant != ChipVariant::C8852C) {
+    if (enable) {
+      clr32(r::R_AX_PCIE_DMA_STOP1, r::B_AX_STOP_PCIEIO);
+      set32(r::R_AX_PCIE_INIT_CFG1, r::B_AX_TXHCI_EN | r::B_AX_RXHCI_EN);
+    } else {
+      set32(r::R_AX_PCIE_DMA_STOP1, r::B_AX_STOP_PCIEIO);
+      clr32(r::R_AX_PCIE_INIT_CFG1, r::B_AX_TXHCI_EN | r::B_AX_RXHCI_EN);
+    }
+    return;
+  }
   if (enable) {
     clr32(r::R_AX_HAXI_INIT_CFG1, r::B_AX_STOP_AXI_MST);
     set32(r::R_AX_HAXI_INIT_CFG1, r::B_AX_TXHCI_EN_V1 | r::B_AX_RXHCI_EN_V1);
@@ -259,8 +321,7 @@ void HalKestrel::pcie_ctrl_dma_all(bool enable) {
 }
 
 bool HalKestrel::pcie_poll_dma_idle() {
-  /* rtw89_pci_poll_dma_all_idle: TX channel busy (BUSY1 [18:8], BUSY2 CH10/
-   * 11), then RX (BUSY3 RXQ/RPQ). 10 us × 10 = the rtw89 100 us window. */
+  /* rtw89_pci_poll_dma_all_idle. 10 us x 10 = the rtw89 100 us window. */
   auto idle = [&](uint16_t reg, uint32_t mask, const char *what) {
     for (int i = 0; i < 10; i++) {
       if ((_device.rtw_read32(reg) & mask) == 0)
@@ -271,26 +332,44 @@ bool HalKestrel::pcie_poll_dma_idle() {
                    _device.rtw_read32(reg));
     return false;
   };
+  if (_variant != ChipVariant::C8852C) {
+    return idle(r::R_AX_PCIE_DMA_BUSY1, r::PCIE_DMA_BUSY1_CHANS_8852B,
+                "txdma ch") &&
+           idle(r::R_AX_PCIE_DMA_BUSY1, r::PCIE_DMA_BUSY1_RX, "rxdma");
+  }
   return idle(r::R_AX_HAXI_DMA_BUSY1, r::HAXI_DMA_BUSY1_CHANS, "txdma ch") &&
          idle(r::R_AX_HAXI_DMA_BUSY2, r::HAXI_DMA_BUSY2_CHANS, "txdma ch10/11") &&
          idle(r::R_AX_HAXI_DMA_BUSY3, r::HAXI_DMA_BUSY3_RX, "rxdma");
 }
 
 void HalKestrel::pcie_clr_idx_all() {
-  /* rtw89_pci_clr_idx_all_ax (8852C): every TX channel incl. ACH4-7 and
-   * CH10/11, plus RXQ + RPQ. */
+  /* rtw89_pci_clr_idx_all_ax. */
   set32(r::R_AX_TXBD_RWPTR_CLR1, r::TXBD_RWPTR_CLR1_ALL);
+  if (_variant != ChipVariant::C8852C) {
+    set32(r::R_AX_RXBD_RWPTR_CLR, r::RXBD_RWPTR_CLR_ALL);
+    return;
+  }
   set32(r::R_AX_TXBD_RWPTR_CLR2_V1, r::TXBD_RWPTR_CLR2_ALL);
   set32(r::R_AX_RXBD_RWPTR_CLR_V1, r::RXBD_RWPTR_CLR_ALL);
 }
 
 void HalKestrel::pcie_mode_op() {
-  /* rtw89_pci_mode_op, 8852C (rtw8852c_pci_info): BD trunc mode needs no
-   * write here; RXBD_PKT (one packet per BD); TX burst 256 B / RX burst
-   * 128 B (V1 encodings); 8 DMA tags; WD DMA intervals 256 ns; and the
-   * TRUNC-mode address-info selects (host 8-byte addr-info select set, WD
-   * addr-info length clear — rtw89 does this even though the 8852C fills
-   * 6-byte v1 entries). */
+  /* rtw89_pci_mode_op. */
+  if (_variant != ChipVariant::C8852C) {
+    clr32(r::R_AX_PCIE_INIT_CFG1, r::B_AX_RXBD_MODE);
+    field32(r::R_AX_PCIE_INIT_CFG1, r::MAC_AX_TX_BURST_2048B,
+            r::B_AX_PCIE_MAX_TXDMA_MSK, r::B_AX_PCIE_MAX_TXDMA_SH);
+    field32(r::R_AX_PCIE_INIT_CFG1, r::MAC_AX_RX_BURST_128B,
+            r::B_AX_PCIE_MAX_RXDMA_MSK, r::B_AX_PCIE_MAX_RXDMA_SH);
+    set32(r::R_AX_PCIE_INIT_CFG1, r::B_AX_LATENCY_CONTROL);
+    field32(r::R_AX_PCIE_EXP_CTRL, r::MAC_AX_TAG_NUM_8, r::B_AX_MAX_TAG_NUM_MSK,
+            r::B_AX_MAX_TAG_NUM_SH);
+    field32(r::R_AX_PCIE_INIT_CFG2, r::MAC_AX_WD_DMA_INTVL_256NS,
+            r::B_AX_WD_ITVL_IDLE_MSK, r::B_AX_WD_ITVL_IDLE_SH);
+    field32(r::R_AX_PCIE_INIT_CFG2, r::MAC_AX_WD_DMA_INTVL_256NS,
+            r::B_AX_WD_ITVL_ACT_MSK, r::B_AX_WD_ITVL_ACT_SH);
+    return;
+  }
   clr32(r::R_AX_HAXI_INIT_CFG1, r::B_AX_RXBD_MODE_V1);
   field32(r::R_AX_HAXI_INIT_CFG1, r::MAC_AX_TX_BURST_V1_256B,
           r::B_AX_HAXI_MAX_TXDMA_MSK, r::B_AX_HAXI_MAX_TXDMA_SH);
@@ -319,8 +398,14 @@ bool HalKestrel::pcie_rst_bdram() {
 }
 
 void HalKestrel::pcie_ctrl_txdma_ch(bool enable) {
-  /* rtw89_pci_ctrl_txdma_ch_ax: every TX channel's STOP bit (STOP1 [18:8],
-   * STOP2 CH10/11). */
+  /* rtw89_pci_ctrl_txdma_ch_ax. */
+  if (_variant != ChipVariant::C8852C) {
+    if (enable)
+      clr32(r::R_AX_PCIE_DMA_STOP1, r::PCIE_DMA_STOP1_CHANS_8852B);
+    else
+      set32(r::R_AX_PCIE_DMA_STOP1, r::PCIE_DMA_STOP1_CHANS_8852B);
+    return;
+  }
   if (enable) {
     clr32(r::R_AX_HAXI_DMA_STOP1, r::HAXI_DMA_STOP1_CHANS);
     clr32(r::R_AX_HAXI_DMA_STOP2, r::HAXI_DMA_STOP2_CHANS);
@@ -337,6 +422,31 @@ static bool ltr_reg_unreadable(uint32_t v) {
 }
 
 bool HalKestrel::pcie_ltr_set(bool enable) {
+  if (_variant != ChipVariant::C8852C) {
+    /* rtw89_pci_ltr_set (8852B). */
+    if (!enable)
+      return true;
+    for (uint16_t reg : {r::R_AX_LTR_CTRL_0, r::R_AX_LTR_CTRL_1,
+                         r::R_AX_LTR_IDLE_LATENCY, r::R_AX_LTR_ACTIVE_LATENCY}) {
+      if (ltr_reg_unreadable(_device.rtw_read32(reg))) {
+        _logger->error("Kestrel PCIe: LTR register 0x{:04x} unreadable", reg);
+        return false;
+      }
+    }
+    set32(r::R_AX_LTR_CTRL_0,
+          r::B_AX_LTR_HW_EN | r::B_AX_LTR_EN | r::B_AX_LTR_WD_NOEMP_CHK);
+    field32(r::R_AX_LTR_CTRL_0, r::PCI_LTR_SPC_500US, r::B_AX_LTR_SPACE_IDX_MSK,
+            r::B_AX_LTR_SPACE_IDX_SH);
+    field32(r::R_AX_LTR_CTRL_0, r::PCI_LTR_IDLE_TIMER_3_2MS,
+            r::B_AX_LTR_IDLE_TIMER_IDX_MSK, r::B_AX_LTR_IDLE_TIMER_IDX_SH);
+    field32(r::R_AX_LTR_CTRL_1, r::LTR_RX_TH_8852C, r::B_AX_LTR_RX0_TH_MSK,
+            r::B_AX_LTR_RX0_TH_SH);
+    field32(r::R_AX_LTR_CTRL_1, r::LTR_RX_TH_8852C, r::B_AX_LTR_RX1_TH_MSK,
+            r::B_AX_LTR_RX1_TH_SH);
+    _device.rtw_write32(r::R_AX_LTR_IDLE_LATENCY, r::LTR_IDLE_LATENCY_8852C);
+    _device.rtw_write32(r::R_AX_LTR_ACTIVE_LATENCY, r::LTR_ACTIVE_LATENCY_8852C);
+    return true;
+  }
   /* rtw89_pci_ltr_set_v1. */
   for (uint16_t reg : {r::R_AX_LTR_CTRL_0, r::R_AX_LTR_CTRL_1, r::R_AX_LTR_DEC_CTRL,
                        r::R_AX_LTR_LATENCY_IDX3, r::R_AX_LTR_LATENCY_IDX0}) {
@@ -371,6 +481,18 @@ bool HalKestrel::pcie_ltr_set(bool enable) {
 
 bool HalKestrel::pcie_ltr_silence() {
   const uint32_t ctrl0 = _device.rtw_read32(r::R_AX_LTR_CTRL_0);
+  if (_variant != ChipVariant::C8852C) {
+    if (ltr_reg_unreadable(ctrl0)) {
+      _logger->error("Kestrel PCIe: LTR_CTRL_0 unreadable (0x{:08x}) — "
+                     "cannot silence LTR",
+                     ctrl0);
+      return false;
+    }
+    _device.rtw_write32(r::R_AX_LTR_CTRL_0,
+                        ctrl0 & ~(r::B_AX_LTR_HW_EN | r::B_AX_LTR_EN));
+    _logger->info("Kestrel PCIe: LTR silenced (was CTRL_0=0x{:08x})", ctrl0);
+    return true;
+  }
   const uint32_t dec = _device.rtw_read32(r::R_AX_LTR_DEC_CTRL);
   if (ltr_reg_unreadable(ctrl0) || ltr_reg_unreadable(dec)) {
     _logger->error("Kestrel PCIe: LTR registers unreadable (CTRL_0=0x{:08x} "
@@ -390,38 +512,63 @@ bool HalKestrel::pcie_ltr_silence() {
 }
 
 bool HalKestrel::pcie_pre_init() {
-  /* rtw89_pci_ops_mac_pre_init_ax, the 8852C branches in order. Runs after
-   * dmac_pre_init (HAXI DMA_MODE=PCIE_1B, HCI enables) and before FWDL. */
-  if (_variant != ChipVariant::C8852C) {
-    _logger->error("Kestrel PCIe: pre-init is ported for the 8852C only");
-    return false;
-  }
+  /* rtw89_pci_ops_mac_pre_init_ax, 8852B and 8852C branches. Runs after
+   * dmac_pre_init and before FWDL. */
   /* Before anything can arm it: a chip the host forbids LTR must never send
-   * one (an Unsupported Request behind a non-LTR switch → AER link reset). */
+   * one (an Unsupported Request behind a non-LTR switch -> AER link reset). */
   if (!_device.ltr_allowed())
     pcie_ltr_silence();
-  pcie_disable_eq();
-  /* deglitch: clear RAC_ANA24[11:8] on both PHYs (16-bit registers). */
-  for (uint16_t phy : {r::R_RAC_DIRECT_OFFSET_G1, r::R_RAC_DIRECT_OFFSET_G2}) {
-    const uint16_t reg = phy + r::RAC_ANA24 * r::RAC_MULT;
-    _device.rtw_write16(reg, _device.rtw_read16(reg) & ~r::B_AX_DEGLITCH);
+  if (_variant != ChipVariant::C8852C) {
+    clr32(r::R_AX_PCIE_PS_CTRL, r::B_AX_L1OFF_PWR_OFF_EN);     /* l1off_pwroff */
+    clr32(r::R_AX_SYS_PW_CTRL, r::B_AX_PSUS_OFF_CAPC_EN);      /* aphy_pwrcut */
+    set32(r::R_AX_SYS_SDIO_CTRL, r::B_AX_PCIE_DIS_L2_CTRL_LDO_HCI); /* hci_ldo */
+    clr32(r::R_AX_SYS_SDIO_CTRL, r::B_AX_PCIE_DIS_WLSUS_AFT_PDN);
+    if (!pcie_mdio_write16_mask(r::RAC_REG_REV2, r::BAC_CMU_EN_DLY_MSK,
+                                r::PCIE_DPHY_DLY_25US)) /* dphy_delay */
+      return false;
+    set32(r::R_AX_HCI_OPT_CTRL, r::B_AX_WAKE_CTRL);            /* power_wake */
+    clr32(r::R_AX_PCIE_EXP_CTRL, r::B_AX_SIC_EN_FORCE_CLKREQ); /* set_sic */
+    /* set_lbc: 2 ms link-bad-check timer + enable. */
+    uint32_t lbc = _device.rtw_read32(r::R_AX_LBC_WATCHDOG);
+    lbc = r::set_clr_word(lbc, r::MAC_AX_LBC_TMR_2MS, r::B_AX_LBC_TIMER_MSK,
+                          r::B_AX_LBC_TIMER_SH);
+    lbc |= r::B_AX_LBC_FLAG | r::B_AX_LBC_EN;
+    _device.rtw_write32(r::R_AX_LBC_WATCHDOG, lbc);
+    /* set_dbg */
+    set32(r::R_AX_PCIE_DBG_CTRL,
+          r::B_AX_ASFF_FULL_NO_STK | r::B_AX_EN_STUCK_DBG);
+    _device.rtw_write32(
+        r::R_AX_PCIE_EXP_CTRL,
+        (_device.rtw_read32(r::R_AX_PCIE_EXP_CTRL) &
+         ~(r::B_AX_ASFF_FULL_NO_STK | r::B_AX_EN_STUCK_DBG)) |
+            r::B_AX_EN_STUCK_DBG);
+    /* set_keep_reg */
+    set32(r::R_AX_PCIE_INIT_CFG1,
+          r::B_AX_PCIE_TXRST_KEEP_REG | r::B_AX_PCIE_RXRST_KEEP_REG);
+  } else {
+    pcie_disable_eq();
+    /* deglitch: clear RAC_ANA24[11:8] on both PHYs (16-bit registers). */
+    for (uint16_t phy : {r::R_RAC_DIRECT_OFFSET_G1, r::R_RAC_DIRECT_OFFSET_G2}) {
+      const uint16_t reg = phy + r::RAC_ANA24 * r::RAC_MULT;
+      _device.rtw_write16(reg, _device.rtw_read16(reg) & ~r::B_AX_DEGLITCH);
+    }
+    clr32(r::R_AX_SYS_SDIO_CTRL, r::B_AX_PCIE_DIS_L2_CTRL_LDO_HCI); /* hci_ldo */
+    set32(r::R_AX_HCI_OPT_CTRL, r::B_AX_WAKE_CTRL);                 /* power_wake */
+    set32(r::R_AX_PCIE_BG_CLR, r::B_AX_BG_CLR_ASYNC_M3);            /* autoload_hang */
+    clr32(r::R_AX_PCIE_BG_CLR, r::B_AX_BG_CLR_ASYNC_M3);
+    /* l12_vmain / gen2_force_ib are CAV-cut only; the plugged modules are cut 1
+     * (CBV), so they are deliberately not transcribed. */
+    clr32(r::R_AX_PCIE_PS_CTRL_V1, r::B_AX_SEL_REQ_ENTR_L1);        /* l1_ent_lat */
+    set32(r::R_AX_PCIE_PS_CTRL_V1, r::B_AX_DMAC0_EXIT_L1_EN);       /* wd_exit_l1 */
+    /* set_io_rcy: 6 ms analog watchdogs on M1/M2/E0, S1 off. */
+    _device.rtw_write32(r::R_AX_PCIE_WDT_TIMER_M1, r::MAC_AX_IO_RCY_ANA_TMR_6MS);
+    _device.rtw_write32(r::R_AX_PCIE_WDT_TIMER_M2, r::MAC_AX_IO_RCY_ANA_TMR_6MS);
+    _device.rtw_write32(r::R_AX_PCIE_WDT_TIMER_E0, r::MAC_AX_IO_RCY_ANA_TMR_6MS);
+    set32(r::R_AX_PCIE_IO_RCY_M1, r::B_AX_PCIE_IO_RCY_WDT_MODE);
+    set32(r::R_AX_PCIE_IO_RCY_M2, r::B_AX_PCIE_IO_RCY_WDT_MODE);
+    set32(r::R_AX_PCIE_IO_RCY_E0, r::B_AX_PCIE_IO_RCY_WDT_MODE);
+    clr32(r::R_AX_PCIE_IO_RCY_S1, r::B_AX_PCIE_IO_RCY_WDT_MODE);
   }
-  clr32(r::R_AX_SYS_SDIO_CTRL, r::B_AX_PCIE_DIS_L2_CTRL_LDO_HCI); /* hci_ldo */
-  set32(r::R_AX_HCI_OPT_CTRL, r::B_AX_WAKE_CTRL);                 /* power_wake */
-  set32(r::R_AX_PCIE_BG_CLR, r::B_AX_BG_CLR_ASYNC_M3);            /* autoload_hang */
-  clr32(r::R_AX_PCIE_BG_CLR, r::B_AX_BG_CLR_ASYNC_M3);
-  /* l12_vmain / gen2_force_ib are CAV-cut only; the plugged modules are cut 1
-   * (CBV), so they are deliberately not transcribed. */
-  clr32(r::R_AX_PCIE_PS_CTRL_V1, r::B_AX_SEL_REQ_ENTR_L1);        /* l1_ent_lat */
-  set32(r::R_AX_PCIE_PS_CTRL_V1, r::B_AX_DMAC0_EXIT_L1_EN);       /* wd_exit_l1 */
-  /* set_io_rcy: 6 ms analog watchdogs on M1/M2/E0, S1 off. */
-  _device.rtw_write32(r::R_AX_PCIE_WDT_TIMER_M1, r::MAC_AX_IO_RCY_ANA_TMR_6MS);
-  _device.rtw_write32(r::R_AX_PCIE_WDT_TIMER_M2, r::MAC_AX_IO_RCY_ANA_TMR_6MS);
-  _device.rtw_write32(r::R_AX_PCIE_WDT_TIMER_E0, r::MAC_AX_IO_RCY_ANA_TMR_6MS);
-  set32(r::R_AX_PCIE_IO_RCY_M1, r::B_AX_PCIE_IO_RCY_WDT_MODE);
-  set32(r::R_AX_PCIE_IO_RCY_M2, r::B_AX_PCIE_IO_RCY_WDT_MODE);
-  set32(r::R_AX_PCIE_IO_RCY_E0, r::B_AX_PCIE_IO_RCY_WDT_MODE);
-  clr32(r::R_AX_PCIE_IO_RCY_S1, r::B_AX_PCIE_IO_RCY_WDT_MODE);
 
   set32(r::R_AX_HAXI_DMA_STOP1, r::B_AX_STOP_WPDMA);
   pcie_ctrl_dma_all(false);
@@ -437,7 +584,8 @@ bool HalKestrel::pcie_pre_init() {
   pcie_ctrl_txdma_ch(false);
   clr32(r::R_AX_HAXI_DMA_STOP1, r::B_AX_STOP_CH12);
   pcie_ctrl_dma_all(true);
-  _logger->info("Kestrel PCIe: HAXI pre-init done (DMA up, CH12 open)");
+  _logger->info("Kestrel PCIe: {} pre-init done (DMA up, CH12 open)",
+                _variant == ChipVariant::C8852C ? "HAXI" : "PCIe");
   return true;
 }
 
@@ -564,13 +712,6 @@ bool HalKestrel::power_on_8852c() {
 }
 
 bool HalKestrel::power_on() {
-  /* USB for both dies; PCIe for the 8852C only (mac_pwr_on_nic_pcie_8852c —
-   * three deltas inside power_on_8852c). The 8852B PCIe sequence is unported
-   * and untested, so keep refusing it rather than run the USB one. */
-  if (!_device.is_usb() && _variant != ChipVariant::C8852C) {
-    _logger->error("Kestrel: PCIe power-on is ported for the 8852C only");
-    return false;
-  }
   /* mac_set_dut_env_mode (init.c:26, the first thing mac_hal_init does):
    * WCPU_FW_CTRL FW_ENV[29:28] = 0 (normal DUT mode). */
   field32(r::R_AX_WCPU_FW_CTRL, 0, r::B_AX_FW_ENV_MSK, r::B_AX_FW_ENV_SH);
@@ -656,6 +797,8 @@ bool HalKestrel::power_on() {
   plat(true);
   plat(false);
   plat(true);
+  if (_pcie)
+    clr32(r::R_AX_SYS_SDIO_CTRL, r::B_AX_PCIE_CALIB_EN); /* 0x70[12]=0 */
 
   /* 0x18[6]=1 then XTAL_SI ANAPAR_WL[6]=1 */
   set32(r::R_AX_SYS_ADIE_PAD_PWR_CTRL, r::B_AX_SYM_PADPDN_WL_PTA_1P3);
@@ -713,6 +856,14 @@ bool HalKestrel::power_on() {
     field32(r::R_AX_SPS_DIG_ON_CTRL0, 0x9, r::B_AX_VOL_L1_MSK, r::B_AX_VOL_L1_SH);
     field32(r::R_AX_SPS_DIG_ON_CTRL0, 0xA, r::B_AX_VREFPFM_L_MSK,
             r::B_AX_VREFPFM_L_SH);
+  }
+  if (_pcie && read_cut() == 1 /* CHIP_CBV */) {
+    set32(r::R_AX_PMC_DBG_CTRL2, r::B_AX_SYSON_DIS_PMCR_AX_WRMSK);
+    const uint16_t ldo = _device.rtw_read16(r::R_AX_HCI_LDO_CTRL);
+    _device.rtw_write16(
+        r::R_AX_HCI_LDO_CTRL,
+        static_cast<uint16_t>((ldo & ~r::B_AX_R_AX_VADJ_MSK) | 0xAu));
+    clr32(r::R_AX_PMC_DBG_CTRL2, r::B_AX_SYSON_DIS_PMCR_AX_WRMSK);
   }
 
   /* Enable DMAC (0x8400) + CMAC (0xC000) function blocks — the pwr-seq tail
@@ -937,24 +1088,31 @@ bool HalKestrel::dle_init_nic() {
    * wde_qt18 / ple_qt46,47) is a different budget from either USB row — the
    * host-interface pages are 64 B WDE × 3328 with a 3228-page HIF quota. */
   const bool pc = c && _pcie;
-  const uint16_t wde_lnk = pc  ? r::PCIE_SCC_WDE_LNK_PAGE_8852C
-                           : c ? r::SCC_WDE_LNK_PAGE_8852C
-                               : r::SCC_WDE_LNK_PAGE;
-  const uint16_t wde_unlnk = pc  ? r::PCIE_SCC_WDE_UNLNK_PAGE_8852C
-                             : c ? r::SCC_WDE_UNLNK_PAGE_8852C
-                                 : r::SCC_WDE_UNLNK_PAGE;
-  const uint16_t ple_lnk = pc  ? r::PCIE_SCC_PLE_LNK_PAGE_8852C
-                           : c ? r::SCC_PLE_LNK_PAGE_8852C
-                               : r::SCC_PLE_LNK_PAGE;
-  const uint16_t wde_hif = pc  ? r::PCIE_SCC_WDE_QT_HIF_8852C
-                           : c ? r::SCC_WDE_QT_HIF_8852C
-                               : r::SCC_WDE_QT_HIF;
-  const uint16_t wde_wcpu = pc  ? r::PCIE_SCC_WDE_QT_WCPU_8852C
-                            : c ? r::SCC_WDE_QT_WCPU_8852C
-                                : r::SCC_WDE_QT_WCPU;
-  const uint16_t wde_cpuio = pc  ? r::PCIE_SCC_WDE_QT_CPU_IO_8852C
-                             : c ? r::SCC_WDE_QT_CPU_IO_8852C
-                                 : r::SCC_WDE_QT_CPU_IO;
+  const bool pb = !c && _pcie;
+  const uint16_t wde_lnk = pc   ? r::PCIE_SCC_WDE_LNK_PAGE_8852C
+                           : pb ? r::PCIE_SCC_WDE_LNK_PAGE_8852B
+                           : c  ? r::SCC_WDE_LNK_PAGE_8852C
+                                : r::SCC_WDE_LNK_PAGE;
+  const uint16_t wde_unlnk = pc   ? r::PCIE_SCC_WDE_UNLNK_PAGE_8852C
+                             : pb ? r::PCIE_SCC_WDE_UNLNK_PAGE_8852B
+                             : c  ? r::SCC_WDE_UNLNK_PAGE_8852C
+                                  : r::SCC_WDE_UNLNK_PAGE;
+  const uint16_t ple_lnk = pc   ? r::PCIE_SCC_PLE_LNK_PAGE_8852C
+                           : pb ? r::PCIE_SCC_PLE_LNK_PAGE_8852B
+                           : c  ? r::SCC_PLE_LNK_PAGE_8852C
+                                : r::SCC_PLE_LNK_PAGE;
+  const uint16_t wde_hif = pc   ? r::PCIE_SCC_WDE_QT_HIF_8852C
+                           : pb ? r::PCIE_SCC_WDE_QT_HIF_8852B
+                           : c  ? r::SCC_WDE_QT_HIF_8852C
+                                : r::SCC_WDE_QT_HIF;
+  const uint16_t wde_wcpu = pc   ? r::PCIE_SCC_WDE_QT_WCPU_8852C
+                            : pb ? r::PCIE_SCC_WDE_QT_WCPU_8852B
+                            : c  ? r::SCC_WDE_QT_WCPU_8852C
+                                 : r::SCC_WDE_QT_WCPU;
+  const uint16_t wde_cpuio = pc   ? r::PCIE_SCC_WDE_QT_CPU_IO_8852C
+                             : pb ? r::PCIE_SCC_WDE_QT_CPU_IO_8852B
+                             : c  ? r::SCC_WDE_QT_CPU_IO_8852C
+                                  : r::SCC_WDE_QT_CPU_IO;
   /* The 8852C has a DEDICATED USB2 DLE quota (dle.c selects dle_mem_usb2_8852c
    * vs dle_mem_usb3_8852c by get_usb_mode). On a USB2 8832CU the USB3 quota
    * caps the RX-DMA PLE pool and wedges RX (burst-then-idle). Detect the live
@@ -965,19 +1123,22 @@ bool HalKestrel::dle_init_nic() {
     const uint32_t st = _device.rtw_read32(r::R_AX_USB_STATUS_V1);
     usb2 = !(st & r::B_AX_R_USB2_SEL) && (st & r::B_AX_MODE_HS);
   }
-  const uint16_t *ple_min = !c   ? r::SCC_PLE_MIN
-                            : pc   ? r::PCIE_SCC_PLE_MIN_8852C
+  const uint16_t *ple_min = pb   ? r::PCIE_SCC_PLE_MIN_8852B
+                            : !c ? r::SCC_PLE_MIN
+                            : pc ? r::PCIE_SCC_PLE_MIN_8852C
                             : usb2 ? r::SCC_PLE_MIN_8852C_USB2
                                    : r::SCC_PLE_MIN_8852C;
-  const uint16_t *ple_max = !c   ? r::SCC_PLE_MAX
-                            : pc   ? r::PCIE_SCC_PLE_MAX_8852C
+  const uint16_t *ple_max = pb   ? r::PCIE_SCC_PLE_MAX_8852B
+                            : !c ? r::SCC_PLE_MAX
+                            : pc ? r::PCIE_SCC_PLE_MAX_8852C
                             : usb2 ? r::SCC_PLE_MAX_8852C_USB2
                                    : r::SCC_PLE_MAX_8852C;
   const int ple_qn = c ? 12 : 11; /* 8852C writes through Q11 (tx_rpt) */
-  if (c)
-    _logger->info("Kestrel DLE: 8852C SCC quota = {} (RX-DMA Q6 max {})",
-                  pc ? "PCIe" : usb2 ? "USB2" : "USB3",
-                  pc ? 1199 : usb2 ? 1646 : 178);
+  if (c || pb)
+    _logger->info("Kestrel DLE: {} SCC quota = {} (RX-DMA Q6 max {})",
+                  c ? "8852C" : "8852B",
+                  _pcie ? "PCIe" : usb2 ? "USB2" : "USB3",
+                  pb ? 229 : pc ? 1199 : usb2 ? 1646 : 178);
   clr32(r::R_AX_DMAC_FUNC_EN, r::B_AX_DLE_WDE_EN | r::B_AX_DLE_PLE_EN);
 
   /* WDE: 64B page, bound 0, free = lnk_pge_num. */
@@ -1083,39 +1244,53 @@ bool HalKestrel::hfc_init_nic() {
    * H2C and WP full conditions at X1, and MODE = POH — the host owns the
    * pages until the release report, not store-and-forward. */
   const bool pc = c && _pcie;
-  const uint16_t ch_min = pc  ? r::HFC_PCIE_CH_MIN_8852C
-                          : c ? r::HFC_NIC_CH_MIN_8852C
-                              : r::HFC_NIC_CH_MIN;
-  const uint16_t ch_max = pc  ? r::HFC_PCIE_CH_MAX_8852C
-                          : c ? r::HFC_NIC_CH_MAX_8852C
-                              : r::HFC_NIC_CH_MAX;
-  const uint16_t pub_g0 = pc  ? r::HFC_PCIE_PUB_G0_8852C
-                          : c ? r::HFC_NIC_PUB_G0_8852C
-                              : r::HFC_NIC_PUB_G0;
-  const uint16_t pub_g1 = pc ? r::HFC_PCIE_PUB_G1_8852C : r::HFC_NIC_PUB_G1;
-  const uint16_t pub_max = pc  ? r::HFC_PCIE_PUB_MAX_8852C
-                           : c ? r::HFC_NIC_PUB_MAX_8852C
-                               : r::HFC_NIC_PUB_MAX;
-  const uint16_t wp07 = pc  ? r::HFC_PCIE_WP_PREC
-                        : c ? r::HFC_NIC_WP_CH07_PREC_8852C
-                            : r::HFC_NIC_WP_CH07_PREC;
-  const uint16_t wp811 = pc  ? r::HFC_PCIE_WP_PREC
-                         : c ? r::HFC_NIC_WP_CH811_PREC_8852C
-                             : r::HFC_NIC_WP_CH811_PREC;
-  const uint16_t ch011_prec = pc ? r::HFC_PCIE_CH011_PREC : r::HFC_NIC_CH011_PREC;
-  const uint16_t h2c_prec = pc ? r::HFC_PCIE_H2C_PREC : r::HFC_USB_H2C_PREC_8852B;
-  const uint8_t h2c_cond = pc ? r::HFC_FULL_COND_X1 : r::HFC_FULL_COND_X2;
-  const uint8_t wp_cond = pc ? r::HFC_FULL_COND_X1 : r::HFC_FULL_COND_X2;
-  const uint32_t fc_mode = pc ? r::MAC_AX_HCIFC_POH : 1u /* MAC_AX_HCIFC_STF */;
+  const bool pb = !c && _pcie;
+  const uint16_t ch_min = pc   ? r::HFC_PCIE_CH_MIN_8852C
+                          : pb ? r::HFC_PCIE_CH_MIN_8852B
+                          : c  ? r::HFC_NIC_CH_MIN_8852C
+                               : r::HFC_NIC_CH_MIN;
+  const uint16_t ch_max = pc   ? r::HFC_PCIE_CH_MAX_8852C
+                          : pb ? r::HFC_PCIE_CH_MAX_8852B
+                          : c  ? r::HFC_NIC_CH_MAX_8852C
+                               : r::HFC_NIC_CH_MAX;
+  const uint16_t pub_g0 = pc   ? r::HFC_PCIE_PUB_G0_8852C
+                          : pb ? r::HFC_PCIE_PUB_G0_8852B
+                          : c  ? r::HFC_NIC_PUB_G0_8852C
+                               : r::HFC_NIC_PUB_G0;
+  const uint16_t pub_g1 = pc   ? r::HFC_PCIE_PUB_G1_8852C
+                          : pb ? r::HFC_PCIE_PUB_G1_8852B
+                               : r::HFC_NIC_PUB_G1;
+  const uint16_t pub_max = pc   ? r::HFC_PCIE_PUB_MAX_8852C
+                           : pb ? r::HFC_PCIE_PUB_MAX_8852B
+                           : c  ? r::HFC_NIC_PUB_MAX_8852C
+                                : r::HFC_NIC_PUB_MAX;
+  const uint16_t wp07 = _pcie ? r::HFC_PCIE_WP_PREC
+                        : c     ? r::HFC_NIC_WP_CH07_PREC_8852C
+                                : r::HFC_NIC_WP_CH07_PREC;
+  const uint16_t wp811 = _pcie ? r::HFC_PCIE_WP_PREC
+                         : c     ? r::HFC_NIC_WP_CH811_PREC_8852C
+                                 : r::HFC_NIC_WP_CH811_PREC;
+  const uint16_t ch011_prec =
+      _pcie ? r::HFC_PCIE_CH011_PREC : r::HFC_NIC_CH011_PREC;
+  const uint16_t h2c_prec =
+      _pcie ? r::HFC_PCIE_H2C_PREC : r::HFC_USB_H2C_PREC_8852B;
+  const uint8_t h2c_cond = _pcie ? r::HFC_FULL_COND_X1 : r::HFC_FULL_COND_X2;
+  const uint8_t wp_cond = _pcie ? r::HFC_FULL_COND_X1 : r::HFC_FULL_COND_X2;
+  const uint32_t fc_mode =
+      _pcie ? r::MAC_AX_HCIFC_POH : 1u /* MAC_AX_HCIFC_STF */;
 
   /* set_fc_func_en(0, 0): disable FC + CH12 while reprogramming. */
   clr32(fc_ctrl, r::B_AX_HCI_FC_EN | r::B_AX_HCI_FC_CH12_EN);
 
   /* Per-channel page ctrl: ACH0-3 + B0MGQ(8) + B0HIQ(9) = {min,max,grp0};
-   * on PCIe also ACH4-7 + B1MGQ(10) + B1HIQ(11) in group 1. */
+   * on 8852CE also ACH4-7 + B1MGQ(10) + B1HIQ(11) in group 1; on 8852BE
+   * ACH0/1 have min=5,max=341 while ACH2/3/B0MGQ/B0HIQ have min=4,max=342. */
   const uint32_t ch = min_max_grp(ch_min, ch_max);
-  w(ach0, ch);
-  w(ach1, ch);
+  const uint32_t ch01 =
+      pb ? min_max_grp(r::HFC_PCIE_CH_MIN_AC01_8852B, r::HFC_PCIE_CH_MAX_AC01_8852B)
+         : ch;
+  w(ach0, ch01);
+  w(ach1, ch01);
   w(ach2, ch);
   w(ach3, ch);
   w(ch8, ch);

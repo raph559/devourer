@@ -1666,8 +1666,13 @@ constexpr uint16_t R_AX_LTE_WDATA = 0xDAF4;
 constexpr uint32_t R_AX_LTECOEX_CTRL = 0x38;   /* LTE-space indirect offset */
 constexpr uint32_t R_AX_LTECOEX_CTRL_2 = 0x3C; /* LTE-space indirect offset */
 constexpr uint16_t R_AX_SYS_SDIO_CTRL = 0x0070;
-/* PCIe power-on deltas — mac_pwr_on_nic_pcie_8852c (pwr_seq_func_8852c.c:834). */
+/* PCIe power-on deltas — mac_pwr_on_nic_pcie_8852{b,c}. */
 constexpr uint32_t B_AX_PCIE_CALIB_EN = 1u << 12; /* R_AX_SYS_SDIO_CTRL */
+constexpr uint32_t B_AX_PSUS_OFF_CAPC_EN = 1u << 14; /* R_AX_SYS_PW_CTRL */
+constexpr uint16_t R_AX_HCI_LDO_CTRL = 0x007A;
+constexpr uint16_t B_AX_R_AX_VADJ_MSK = 0xFu;
+constexpr uint16_t R_AX_DMAC_CLK_EN = 0x8404;
+constexpr uint32_t B_AX_DISPATCHER_CLK_EN = 1u << 18;
 constexpr uint32_t B_AX_PAD_HCI_SEL_V2_SH = 3;    /* R_AX_SYS_STATUS1 */
 constexpr uint32_t B_AX_PAD_HCI_SEL_V2_MSK = 0x7;
 constexpr uint32_t MAC_AX_HCI_SEL_PCIE_USB = 3;
@@ -1841,6 +1846,86 @@ constexpr uint32_t PCIE_LTR_IDX_IDLE = 3;
 constexpr uint32_t LTR_IDLE_LATENCY_8852C = 0x90039003;
 constexpr uint32_t LTR_ACTIVE_LATENCY_8852C = 0x880b880b;
 constexpr uint32_t LTR_RX_TH_8852C = 0x28;
+/* 8852B non-V1 PCIe registers (rtw89 pci.h / reg.h / rtw8852be.c). */
+constexpr uint32_t B_AX_PCIE_DIS_WLSUS_AFT_PDN = 1u << 14; /* R_AX_SYS_SDIO_CTRL */
+constexpr uint16_t R_AX_PCIE_INIT_CFG1 = 0x1000;
+constexpr uint32_t B_AX_PCIE_TXRST_KEEP_REG = 1u << 22;
+constexpr uint32_t B_AX_PCIE_RXRST_KEEP_REG = 1u << 23;
+constexpr uint32_t B_AX_RXBD_MODE = 1u << 18;
+constexpr uint8_t B_AX_PCIE_MAX_RXDMA_SH = 14;
+constexpr uint32_t B_AX_PCIE_MAX_RXDMA_MSK = 0x7u;
+constexpr uint32_t MAC_AX_RX_BURST_128B = 3u;
+constexpr uint32_t B_AX_RXHCI_EN = 1u << 13;
+constexpr uint32_t B_AX_LATENCY_CONTROL = 1u << 12;
+constexpr uint32_t B_AX_TXHCI_EN = 1u << 11;
+constexpr uint8_t B_AX_PCIE_MAX_TXDMA_SH = 8;
+constexpr uint32_t B_AX_PCIE_MAX_TXDMA_MSK = 0x7u;
+constexpr uint32_t MAC_AX_TX_BURST_2048B = 7u;
+constexpr uint16_t R_AX_PCIE_INIT_CFG2 = 0x1004;
+constexpr uint8_t B_AX_WD_ITVL_IDLE_SH = 24;
+constexpr uint32_t B_AX_WD_ITVL_IDLE_MSK = 0xFu;
+constexpr uint8_t B_AX_WD_ITVL_ACT_SH = 16;
+constexpr uint32_t B_AX_WD_ITVL_ACT_MSK = 0xFu;
+constexpr uint16_t R_AX_PCIE_PS_CTRL = 0x1008;
+constexpr uint32_t B_AX_L1OFF_PWR_OFF_EN = 1u << 5;
+constexpr uint16_t R_AX_PCIE_DMA_STOP1 = 0x1010;
+constexpr uint32_t PCIE_DMA_STOP1_CHANS_8852B = 0x70F00u; /* ACH0-3,CH8,CH9,CH12 */
+constexpr uint16_t R_AX_RXBD_RWPTR_CLR = 0x1018;
+constexpr uint16_t R_AX_PCIE_DMA_BUSY1 = 0x101C;
+constexpr uint32_t PCIE_DMA_BUSY1_CHANS_8852B = 0x70F00u;
+constexpr uint32_t PCIE_DMA_BUSY1_RX = 0x3u;
+constexpr uint16_t R_AX_MDIO_CFG = 0x10A0;
+constexpr uint16_t R_AX_MDIO_WDATA = 0x10A4;
+constexpr uint16_t R_AX_MDIO_RDATA = 0x10A6;
+constexpr uint16_t B_AX_MDIO_PHY_ADDR_MSK = 0x3000u;
+constexpr uint8_t B_AX_MDIO_PHY_ADDR_SH = 12;
+constexpr uint16_t B_AX_MDIO_RFLAG = 1u << 9;
+constexpr uint16_t B_AX_MDIO_WFLAG = 1u << 8;
+constexpr uint8_t MDIO_PG0_G1 = 0;
+constexpr uint8_t MDIO_PG1_G1 = 1;
+constexpr uint8_t RAC_REG_REV2 = 0x1B;
+constexpr uint16_t BAC_CMU_EN_DLY_MSK = 0xF000u;
+constexpr uint16_t PCIE_DPHY_DLY_25US = 0x1u;
+constexpr uint16_t R_AX_PCIE_DBG_CTRL = 0x11C0;
+constexpr uint32_t B_AX_ASFF_FULL_NO_STK = 1u << 1;
+constexpr uint32_t B_AX_EN_STUCK_DBG = 1u << 0;
+constexpr uint16_t R_AX_LBC_WATCHDOG = 0x11D8;
+constexpr uint8_t B_AX_LBC_TIMER_SH = 4;
+constexpr uint32_t B_AX_LBC_TIMER_MSK = 0xFu;
+constexpr uint32_t MAC_AX_LBC_TMR_2MS = 8u;
+constexpr uint32_t B_AX_LBC_FLAG = 1u << 1;
+constexpr uint32_t B_AX_LBC_EN = 1u << 0;
+constexpr uint16_t R_AX_PCIE_HIMR10 = 0x13B0;
+constexpr uint16_t R_AX_PCIE_EXP_CTRL = 0x13F0;
+constexpr uint8_t B_AX_MAX_TAG_NUM_SH = 16;
+constexpr uint32_t B_AX_MAX_TAG_NUM_MSK = 0x7u;
+constexpr uint32_t B_AX_SIC_EN_FORCE_CLKREQ = 1u << 4;
+constexpr uint32_t B_AX_LTR_EN = 1u << 1;
+constexpr uint32_t B_AX_LTR_WD_NOEMP_CHK = 1u << 6;
+constexpr uint8_t B_AX_LTR_SPACE_IDX_SH = 12;
+constexpr uint32_t B_AX_LTR_SPACE_IDX_MSK = 0x3u;
+constexpr uint16_t R_AX_LTR_IDLE_LATENCY = 0x8418;
+constexpr uint16_t R_AX_LTR_ACTIVE_LATENCY = 0x841C;
+/* 8852B PCIe SCC (NIC) DLE quota (rtw8852b_dle_mem_pcie: wde_size7 / ple_size6 /
+ * wde_qt7 / ple_qt18,58). */
+constexpr uint16_t PCIE_SCC_WDE_LNK_PAGE_8852B = 510;
+constexpr uint16_t PCIE_SCC_WDE_UNLNK_PAGE_8852B = 2;
+constexpr uint16_t PCIE_SCC_PLE_LNK_PAGE_8852B = 496;
+constexpr uint16_t PCIE_SCC_WDE_QT_HIF_8852B = 446;
+constexpr uint16_t PCIE_SCC_WDE_QT_WCPU_8852B = 48;
+constexpr uint16_t PCIE_SCC_WDE_QT_CPU_IO_8852B = 16;
+constexpr uint16_t PCIE_SCC_PLE_MIN_8852B[11] = {147, 0, 16, 20, 17, 13,
+                                                 89, 0, 32, 14, 8};
+constexpr uint16_t PCIE_SCC_PLE_MAX_8852B[11] = {147, 0, 16, 20, 157, 13,
+                                                 229, 0, 172, 14, 24};
+/* 8852B PCIe HFC (rtw8852b_hfc_param_ini_pcie[RTW89_QTA_SCC]). */
+constexpr uint16_t HFC_PCIE_CH_MIN_AC01_8852B = 5;
+constexpr uint16_t HFC_PCIE_CH_MAX_AC01_8852B = 341;
+constexpr uint16_t HFC_PCIE_CH_MIN_8852B = 4;
+constexpr uint16_t HFC_PCIE_CH_MAX_8852B = 342;
+constexpr uint16_t HFC_PCIE_PUB_G0_8852B = 446;
+constexpr uint16_t HFC_PCIE_PUB_G1_8852B = 0;
+constexpr uint16_t HFC_PCIE_PUB_MAX_8852B = 446;
 /* 8852C PCIe SCC (NIC) DLE quota (dle_mem_pcie_8852c: wde_size19 / ple_size19
  * / wde_qt18 / ple_qt46,47). */
 constexpr uint16_t PCIE_SCC_WDE_LNK_PAGE_8852C = 3328;

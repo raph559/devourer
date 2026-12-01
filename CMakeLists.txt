@@ -118,9 +118,9 @@ if(DEVOURER_PCIE)
             "DEVOURER_PCIE=ON requires Linux (vfio-pci) or Windows (register proxy).")
     endif()
     if(WIN32)
-        if(NOT DEVOURER_KESTREL_8852C)
+        if(NOT DEVOURER_KESTREL)
             message(FATAL_ERROR
-                "DEVOURER_PCIE=ON on Windows requires DEVOURER_KESTREL_8852C=ON: "
+                "DEVOURER_PCIE=ON on Windows requires DEVOURER_KESTREL=ON: "
                 "only the AX plane is ported there (the 88xx plane waits on an "
                 "eventfd).")
         endif()
@@ -130,7 +130,7 @@ if(DEVOURER_PCIE)
                 "pointing at the register proxy driver's regproxy_ioctl.h.")
         endif()
     endif()
-    if(NOT DEVOURER_JAGUAR2_8821C AND NOT DEVOURER_KESTREL_8852C)
+    if(NOT DEVOURER_JAGUAR2_8821C AND NOT DEVOURER_KESTREL)
         message(FATAL_ERROR
             "DEVOURER_PCIE=ON requires DEVOURER_JAGUAR2_8821C=ON (RTL8821CE, the "
             "88xx buffer-descriptor DMA plane) or DEVOURER_KESTREL_8852C=ON "
@@ -452,7 +452,7 @@ if(DEVOURER_PCIE)
     if(DEVOURER_JAGUAR2_8821C AND NOT WIN32)
         target_sources(devourer PRIVATE src/PcieDma88xx.cpp src/PcieDma88xx.h)
     endif()
-    if(DEVOURER_KESTREL_8852C)
+    if(DEVOURER_KESTREL)
         target_sources(devourer PRIVATE src/PcieDmaAx.cpp src/PcieDmaAx.h)
     endif()
     target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_PCIE=1)

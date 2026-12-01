@@ -32,10 +32,6 @@ constexpr ULONG_PTR kFrameAt4GiB = ULONG_PTR{1} << (32 - kPageShift);
  * keep the lowest. The last attempt takes every free large page. */
 constexpr size_t kOverRequest[] = {4, 16};
 constexpr size_t kRequestEverything = 4096;
-/* Single pages come from anywhere too, and few of them from below 4 GiB:
- * how many to ask for, in turn, when some must be that low. */
-constexpr size_t kPageRequests[] = {size_t{1} << 15, size_t{1} << 17,
-                                    size_t{1} << 19};
 
 using AllocatePages2Fn = BOOL(WINAPI *)(HANDLE, PULONG_PTR, PULONG_PTR,
                                         PMEM_EXTENDED_PARAMETER, ULONG);
@@ -283,34 +279,69 @@ bool PcieTransport::init_dma() {
    * be low is then made of those, and only the rest of blocks. */
   const size_t head_pages = low_need * kPagesPerBlock;
   if (_os->blocks.empty() && low_need) {
-    for (size_t request : requests) {
-      std::vector<ULONG_PTR> frames = allocate_blocks(request);
-      _os->blocks = take_lowest_blocks(frames, need - low_need, kPagesPerBlock,
-                                       limit_frame);
-      free_blocks(frames);
-      if (!_os->blocks.empty())
-        break;
+    if (need > low_need) {
+      for (size_t request : requests) {
+        std::vector<ULONG_PTR> frames = allocate_blocks(request);
+        _os->blocks = take_lowest_blocks(frames, need - low_need,
+                                         kPagesPerBlock, limit_frame);
+        free_blocks(frames);
+        if (!_os->blocks.empty())
+          break;
+      }
+      _logger->info("PcieTransport: no 2 MiB block is free below 4 GiB; {} of "
+                    "the {} other blocks found",
+                    _os->blocks.size(), need - low_need);
+    } else {
+      _logger->info("PcieTransport: no {}x2 MiB blocks free below 4 GiB; "
+                    "trying {} single pages below 4 GiB",
+                    need, head_pages);
     }
-    _logger->info("PcieTransport: no 2 MiB block is free below 4 GiB; {} of "
-                  "the {} other blocks found",
-                  _os->blocks.size(), need - low_need);
-    for (size_t request : kPageRequests) {
-      if (_os->blocks.empty() || !_os->head.empty())
-        break;
-      std::vector<ULONG_PTR> frames = allocate_pages(request);
-      const auto low = std::count_if(
-          frames.begin(), frames.end(),
-          [](ULONG_PTR frame) { return frame < kFrameAt4GiB; });
-      _logger->info("PcieTransport: of {} single pages, {} are below 4 GiB "
-                    "({} wanted)",
-                    frames.size(), low, head_pages);
-      _os->head = take_lowest_blocks(frames, head_pages, 1, kFrameAt4GiB);
-      free_blocks(frames);
+    if (need == low_need || !_os->blocks.empty()) {
+      constexpr uint64_t kReserveBytes = uint64_t{256} << 20;
+      constexpr size_t kMaxAsk = size_t{1} << 16, kMinAsk = 1024;
+      for (int attempt = 0; attempt < 2 && _os->head.empty(); attempt++) {
+        if (attempt)
+          Sleep(150);
+        std::vector<ULONG_PTR> held;
+        size_t low = 0, ask = kMaxAsk;
+        while (low < head_pages) {
+          MEMORYSTATUSEX ms{};
+          ms.dwLength = sizeof(ms);
+          if (GlobalMemoryStatusEx(&ms)) {
+            if (ms.ullAvailPhys <= kReserveBytes)
+              break;
+            const size_t budget =
+                static_cast<size_t>((ms.ullAvailPhys - kReserveBytes) / kPageBytes);
+            if (budget == 0)
+              break;
+            if (ask > budget)
+              ask = budget < kMinAsk ? kMinAsk : budget;
+          }
+          std::vector<ULONG_PTR> frames = allocate_pages(ask);
+          if (frames.empty()) {
+            if (ask > kMinAsk) {
+              ask /= 2;
+              continue;
+            }
+            break;
+          }
+          for (ULONG_PTR frame : frames)
+            low += (frame < kFrameAt4GiB) ? 1 : 0;
+          held.insert(held.end(), frames.begin(), frames.end());
+        }
+        _logger->info("PcieTransport: of {} single pages, {} are below 4 GiB "
+                      "({} wanted)",
+                      held.size(), low, head_pages);
+        _os->head = take_lowest_blocks(held, head_pages, 1, kFrameAt4GiB);
+        free_blocks(held);
+      }
     }
     if (_os->head.empty())
       free_blocks(_os->blocks);
   }
-  if (_os->blocks.empty()) {
+  const size_t mapped_blocks =
+      _os->blocks.size() + (_os->head.empty() ? 0 : low_need);
+  if (mapped_blocks < need) {
     _logger->error("PcieTransport: could not get {} locked 2 MiB blocks within "
                    "{} address bits with {} of them, or as many single pages, "
                    "below 4 GiB — free memory is too fragmented; try after a "
@@ -382,11 +413,17 @@ bool PcieTransport::init_dma() {
                    GetLastError());
     return false;
   }
-  _logger->info("PcieTransport: DMA slab is {} locked 2 MiB blocks, physical "
-                "0x{:x}..0x{:x}, and {} single pages below 4 GiB, used as bus "
-                "addresses",
-                _os->blocks.size(), _slab.chunk_iova.front(),
-                _slab.chunk_iova.back() + kBlockBytes, _os->head.size());
+  if (!_slab.chunk_iova.empty()) {
+    _logger->info("PcieTransport: DMA slab is {} locked 2 MiB blocks, physical "
+                  "0x{:x}..0x{:x}, and {} single pages below 4 GiB, used as bus "
+                  "addresses",
+                  _os->blocks.size(), _slab.chunk_iova.front(),
+                  _slab.chunk_iova.back() + kBlockBytes, _os->head.size());
+  } else {
+    _logger->info("PcieTransport: DMA slab is 0 locked 2 MiB blocks and {} "
+                  "single pages below 4 GiB, used as bus addresses",
+                  _os->head.size());
+  }
   return true;
 }
 

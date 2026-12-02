@@ -133,8 +133,9 @@ if(DEVOURER_PCIE)
     if(NOT DEVOURER_JAGUAR2_8821C AND NOT DEVOURER_KESTREL)
         message(FATAL_ERROR
             "DEVOURER_PCIE=ON requires DEVOURER_JAGUAR2_8821C=ON (RTL8821CE, the "
-            "88xx buffer-descriptor DMA plane) or DEVOURER_KESTREL_8852C=ON "
-            "(RTL8852CE, the AX HAXI DMA plane) — a PCIe build without either "
+            "88xx buffer-descriptor DMA plane) or DEVOURER_KESTREL_8852B=ON / "
+            "DEVOURER_KESTREL_8852C=ON (RTL8852BE / RTL8852CE, the AX HAXI DMA "
+            "plane) — a PCIe build without either "
             "has no usable chip. Not an architectural limit for the HalMAC "
             "families — RTL8822BE (Jaguar2) / RTL8822CE (Jaguar3) could reuse "
             "the 88xx rings with per-chip HAL gates. Jaguar1 PCIe parts "

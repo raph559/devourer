@@ -866,8 +866,8 @@ bool RtlKestrelDevice::SendTrigger(const devourer::TriggerConfig &cfg) {
 bool RtlKestrelDevice::SetStationIdentity(const devourer::MacAddr &own,
                                           const devourer::MacAddr &bssid) {
   if (!_tx_up || _device.is_usb()) {
-    _logger->error("Kestrel: SetStationIdentity needs an RTL8852CE after "
-                   "InitWrite");
+    _logger->error("Kestrel: SetStationIdentity needs a PCIe RTL8852BE/CE "
+                   "after InitWrite");
     return false;
   }
   _station_identity = _hal.set_station_identity(own.data(), bssid.data());

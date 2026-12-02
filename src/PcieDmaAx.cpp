@@ -41,11 +41,29 @@ constexpr TxChRegs kTxCh[PcieDmaAx::kTxChannels] = {
     {0x143A, 0x11D4, 0x1424, 0x1460, 55, 5, 1},  /* CH11 B1HI */
     {0x1038, 0x1080, 0x1328, 0x1280, 60, 4, 1},  /* CH12 FWCMD */
 };
+/* ---- 8852B non-V1 PCIe ring registers (rtw89 rtw8852be.c / pci.h).
+ * Inactive channels (ACH4-7, CH10-11) are left zeroed and skipped. ---- */
+constexpr TxChRegs kTxCh8852B[PcieDmaAx::kTxChannels] = {
+    {0x1024, 0x1058, 0x1200, 0x1110, 0, 5, 2},   /* ACH0 */
+    {0x1026, 0x105C, 0x1204, 0x1118, 5, 5, 2},   /* ACH1 */
+    {0x1028, 0x1060, 0x1208, 0x1120, 10, 5, 2},  /* ACH2 */
+    {0x102A, 0x1064, 0x120C, 0x1128, 15, 5, 2},  /* ACH3 */
+    {}, {}, {}, {},                              /* ACH4..7 disabled */
+    {0x1034, 0x1078, 0x1220, 0x1150, 20, 4, 1},  /* CH8  B0MG */
+    {0x1036, 0x107C, 0x1224, 0x1158, 24, 4, 1},  /* CH9  B0HI */
+    {}, {},                                      /* CH10..11 disabled */
+    {0x1038, 0x1080, 0x1228, 0x1160, 28, 4, 1},  /* CH12 FWCMD */
+};
 constexpr uint16_t R_RXQ_NUM = 0x1210, R_RXQ_IDX = 0x1218, R_RXQ_DESA_L = 0x1220;
 constexpr uint16_t R_RPQ_NUM = 0x1212, R_RPQ_IDX = 0x121C, R_RPQ_DESA_L = 0x1228;
+constexpr uint16_t R_RXQ_NUM_V0 = 0x1020, R_RXQ_IDX_V0 = 0x1050,
+                   R_RXQ_DESA_L_V0 = 0x1100;
+constexpr uint16_t R_RPQ_NUM_V0 = 0x1022, R_RPQ_IDX_V0 = 0x1054,
+                   R_RPQ_DESA_L_V0 = 0x1108;
 /* Interrupt masks this plane could enable (unused: polling). */
 constexpr uint16_t R_AX_HAXI_HIMR00 = 0x10B0;
 constexpr uint16_t R_AX_PCIE_HIMR00_V1 = 0x30B0;
+constexpr uint16_t R_AX_PCIE_HIMR10 = 0x13B0;
 
 /* TXBD / addr_info / rxbd_info / RPP field encodings (rtw89 pci.h). */
 constexpr uint16_t TXBD_OPTION_LS = 1u << 14;

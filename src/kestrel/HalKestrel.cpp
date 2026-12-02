@@ -423,15 +423,21 @@ static bool ltr_reg_unreadable(uint32_t v) {
 
 bool HalKestrel::pcie_ltr_set(bool enable) {
   if (_variant != ChipVariant::C8852C) {
-    /* rtw89_pci_ltr_set (8852B). */
-    if (!enable)
-      return true;
+    /* rtw89_pci_ltr_set (8852B) + vendor mac_ax pcie_deinit disable.
+     * Upstream Linux rtw89_pci_ltr_set(!en) returns early, whereas Realtek's
+     * vendor 8852B pcie_deinit disables LTR_HW_EN / LTR_EN / LTR_WD_NOEMP_CHK
+     * so hardware LTR is not left armed when handing the device back. */
     for (uint16_t reg : {r::R_AX_LTR_CTRL_0, r::R_AX_LTR_CTRL_1,
                          r::R_AX_LTR_IDLE_LATENCY, r::R_AX_LTR_ACTIVE_LATENCY}) {
       if (ltr_reg_unreadable(_device.rtw_read32(reg))) {
         _logger->error("Kestrel PCIe: LTR register 0x{:04x} unreadable", reg);
         return false;
       }
+    }
+    if (!enable) {
+      clr32(r::R_AX_LTR_CTRL_0,
+            r::B_AX_LTR_HW_EN | r::B_AX_LTR_EN | r::B_AX_LTR_WD_NOEMP_CHK);
+      return true;
     }
     set32(r::R_AX_LTR_CTRL_0,
           r::B_AX_LTR_HW_EN | r::B_AX_LTR_EN | r::B_AX_LTR_WD_NOEMP_CHK);

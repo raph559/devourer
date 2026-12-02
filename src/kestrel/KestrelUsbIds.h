@@ -76,7 +76,8 @@ struct KestrelPciId {
 
 inline constexpr KestrelPciId kKestrelPciIds[] = {
     {0x10ec, 0xc852, ChipVariant::C8852C}, /* RTL8852CE */
-    {0x10ec, 0xb852, ChipVariant::C8852B}, /* RTL8852BE (unported) */
+    {0x10ec, 0xb852, ChipVariant::C8852B}, /* RTL8852BE */
+    {0x10ec, 0xb85b, ChipVariant::C8852B}, /* RTL8852BE (0xB85B variant) */
 };
 
 inline std::optional<ChipVariant> variant_for_pci_id(uint16_t vid,

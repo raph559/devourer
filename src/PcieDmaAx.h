@@ -58,17 +58,19 @@ public:
   static constexpr uint32_t kWdPages = 512;      /* RTW89_PCI_TXWD_NUM_MAX */
   static constexpr uint32_t kWdPageSize = 128;   /* RTW89_PCI_TXWD_PAGE_SIZE */
   static constexpr uint32_t kRxBufSize = 11496;  /* RTW89_PCI_RX_BUF_SIZE 11494, 8-aligned */
+  static constexpr uint32_t kRxBufSize8852B = 4096;
   static constexpr uint32_t kPayloadSize = 4096; /* per-page frame bounce */
   static constexpr uint32_t kFwcmdSlotSize = 2304; /* rxd 16 + fwcmd hdr 8 + 2020 section, rounded */
   /* Slab spacing of RX buffers and fwcmd slots: the next power of two above
    * their size, so that no object straddles a chunk of a chunked DmaSlab. */
   static constexpr uint32_t kRxBufStride = 16384;
+  static constexpr uint32_t kRxBufStride8852B = 4096;
   static constexpr uint32_t kFwcmdSlotStride = 4096;
 
   PcieDmaAx(PcieTransport &t, Logger_t logger, int rx_poll_us,
-            bool quick_submit = false);
+            bool quick_submit = false, bool is_8852b = false);
 
-  const char *name() const override { return "ax-haxi"; }
+  const char *name() const override { return _is_8852b ? "ax-pcie" : "ax-haxi"; }
   size_t slab_bytes() const override;
   unsigned dma_address_bits() const override;
   size_t low_slab_bytes() const override;
@@ -123,10 +125,19 @@ private:
   /* Reap the RXQ ring, delivering packets. Returns buffers consumed. */
   uint32_t reap_rxq(const std::function<void(const uint8_t *, int)> &on_data);
 
+  uint32_t rx_buf_size() const { return _is_8852b ? kRxBufSize8852B : kRxBufSize; }
+  uint32_t rx_buf_stride() const {
+    return _is_8852b ? kRxBufStride8852B : kRxBufStride;
+  }
+  bool tx_ch_active(uint32_t ch) const {
+    return !_is_8852b || ch <= 3 || ch == 8 || ch == 9 || ch == 12;
+  }
+
   PcieTransport &_t;
   Logger_t _logger;
   int _rx_poll_us;
   bool _quick_submit; /* PcieTransport::Config::tx_quick_submit */
+  bool _is_8852b;
   std::atomic<bool> _kick_deferred{false};
 
   std::array<TxRing, kTxChannels> _tx{};

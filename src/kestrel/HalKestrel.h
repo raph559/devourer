@@ -464,8 +464,10 @@ private:
 
   bool usb_pre_init();
   void usb_init(); /* runtime USB init (endpoint NUMP/burst) — usb_init_8852b */
-  /* pcie_pre_init pieces (rtw89 pci.c, 8852C branches only). */
+  /* pcie_pre_init pieces (rtw89 pci.c, 8852B and 8852C branches). */
   void pcie_disable_eq();
+  bool pcie_mdio_read16(uint8_t addr, uint16_t &val);
+  bool pcie_mdio_write16_mask(uint8_t addr, uint16_t mask, uint16_t data);
   void pcie_ctrl_dma_all(bool enable);
   bool pcie_poll_dma_idle();
   void pcie_clr_idx_all();

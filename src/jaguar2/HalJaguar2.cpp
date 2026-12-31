@@ -1943,17 +1943,32 @@ void HalJaguar2::coex_wlan_only(bool is_5g) {
  * antenna switch on 0xcb4[29:28] driven by rfe_module_type — NOT the 8822B
  * 0xcbc[9:8]). */
 void HalJaguar2::coex_wlan_only_8821c(bool is_5g) {
-  /* hw_config: GNT owner -> WL, gnt_wl=1/gnt_bt=0. */
-  _device.phy_set_bb_reg(0x0070, 0x04000000, 0x1);
-  _device.phy_set_bb_reg(0x1704, 0xffffffff, 0x7700);
-  _device.phy_set_bb_reg(0x1700, 0xffffffff, 0xc00f0038);
-  _device.phy_set_bb_reg(0x06c0, 0xffffffff, 0xaaaaaaaa);
-  _device.phy_set_bb_reg(0x06c4, 0xffffffff, 0xaaaaaaaa);
-
-  /* switch_antenna: rfe_module_type = efuse RFE & 0x1f decides the ext-ant
-   * switch existence + polarity. */
   const uint8_t rfe_mod =
       static_cast<uint8_t>((_efuse_valid ? _efuse_map[0xCA] : 0) & 0x1f);
+  const bool shared_bt = is_5g && rfe_mod == 2 && _device.is_usb() &&
+                         _device.idVendor() == 0x0bda &&
+                         _device.idProduct() == 0xc820;
+
+  /* On the C820 combo board the WLAN-only grant suppresses BLE advertising
+   * on the companion Bluetooth interface. Enable PTA before setting grants.
+   * Keep the existing RFE-dependent antenna polarity below. */
+  if (shared_bt) {
+    _device.phy_set_bb_reg(0x0040, 0x00000220, 0x11);
+    _device.phy_set_bb_reg(0x04c4, 0x00300000, 1);
+    _device.phy_set_bb_reg(0x0760, 0x10000000, 1);
+    _device.phy_set_bb_reg(0x0790, 0x000000ff, 5);
+  }
+
+  /* Keep WLAN ownership and high GNT_WL. Let PTA arbitrate GNT_BT
+   * on the shared board, otherwise keep GNT_BT low. */
+  _device.phy_set_bb_reg(0x0070, 0x04000000, 0x1);
+  _device.phy_set_bb_reg(0x1704, 0xffffffff, shared_bt ? 0x3300 : 0x7700);
+  _device.phy_set_bb_reg(0x1700, 0xffffffff, 0xc00f0038);
+  const uint32_t table = shared_bt ? 0x55555555 : 0xaaaaaaaa;
+  _device.phy_set_bb_reg(0x06c0, 0xffffffff, table);
+  _device.phy_set_bb_reg(0x06c4, 0xffffffff, table);
+
+  /* switch_antenna: rfe_module_type decides switch existence and polarity. */
   const bool exist = !(rfe_mod == 5 || rfe_mod == 6);
   if (!exist) {
     _logger->info("Jaguar2/8821C: coex WL-only (rfe_mod={} no ext-ant switch)",
@@ -1973,9 +1988,10 @@ void HalJaguar2::coex_wlan_only_8821c(bool is_5g) {
   _device.phy_set_bb_reg(0x004c, 0x01800000, 0x2);
   _device.phy_set_bb_reg(0x0cb4, 0x000000ff, 0x77);
   _device.phy_set_bb_reg(0x0cb4, 0x30000000, inv ? 0x2 : 0x1);
-  _logger->info("Jaguar2/8821C: coex WL-only antenna (rfe_mod={} wlg@btg={} "
+  _logger->info("Jaguar2/8821C: coex {} antenna (rfe_mod={} wlg@btg={} "
                 "main={} inv={} is_5g={})",
-                rfe_mod, wlg_at_btg, ant_at_main, inv, is_5g ? 1 : 0);
+                shared_bt ? "shared PTA" : "WL-only", rfe_mod, wlg_at_btg,
+                ant_at_main, inv, is_5g ? 1 : 0);
 }
 
 /* rtl8821c_phy_bf_init (reference/8821cu/hal/rtl8821c/rtl8821c_phy.c): MU-MIMO /
